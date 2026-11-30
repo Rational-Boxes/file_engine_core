@@ -801,3 +801,14 @@ target_include_directories(test_config_precedence PRIVATE ${CMAKE_CURRENT_SOURCE
 target_link_libraries(test_config_precedence fileengine_core ${LIBPQ_LIBRARIES})
 add_test(NAME test_config_precedence COMMAND test_config_precedence)
 set_tests_properties(test_config_precedence PROPERTIES LABELS "unit" TIMEOUT 60)
+
+# Per-tenant storage figures for the System page (F4): the classification is one
+# recursive SQL statement, so it is tested against a real database.
+add_executable(tenant_storage_live_tests tenant_storage_live_tests.cpp)
+target_include_directories(tenant_storage_live_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/include)
+target_link_libraries(tenant_storage_live_tests
+    fileengine_core ${LIBPQ_LIBRARIES} Threads::Threads)
+add_test(NAME tenant_storage_live_tests COMMAND tenant_storage_live_tests)
+set_tests_properties(tenant_storage_live_tests PROPERTIES
+    LABELS "lifecycle" SKIP_RETURN_CODE 77)

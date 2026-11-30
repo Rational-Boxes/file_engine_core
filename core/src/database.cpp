@@ -7217,4 +7217,58 @@ Result<std::vector<std::string>> Database::get_all_roles(const std::string& tena
     return Result<std::vector<std::string>>::ok(roles);
 }
 
+Result<Database::TenantStorageSummary> Database::tenant_storage_summary(const std::string& tenant) {
+    // Read-only and potentially a full scan of files x versions, so it goes to
+    // the read pool. The caller (GetTenantStorage) caches the answer.
+    auto conn = acquire(DbOp::Read);
+    if (!conn || !conn->is_valid()) {
+        return Result<TenantStorageSummary>::err("Failed to acquire database connection");
+    }
+    PGconn* pg_conn = conn->get_connection();
+    const std::string s = "\"" + get_schema_prefix(tenant) + "\"";
+
+    // Keep this in step with STORAGE_SQL in admin_master_control's
+    // accounting_store.py: the System page and the console's bill must agree.
+    const std::string sql =
+        "WITH RECURSIVE dead AS ("
+        "  SELECT uid FROM " + s + ".files WHERE deleted"
+        "  UNION"
+        "  SELECT f.uid FROM " + s + ".files f JOIN dead d ON f.parent_uid = d.uid"
+        "), classified AS ("
+        "  SELECT f.uid, v.size,"
+        "         (p.uid IS NOT NULL AND NOT p.is_container) AS is_rendition,"
+        "         (d.uid IS NOT NULL)                        AS in_bin"
+        "    FROM " + s + ".files f"
+        "    LEFT JOIN " + s + ".files p ON p.uid = f.parent_uid"
+        "    LEFT JOIN dead d ON d.uid = f.uid"
+        "    JOIN " + s + ".versions v ON v.file_uid = f.uid"
+        "   WHERE NOT f.is_container AND NOT COALESCE(f.erased, FALSE)"
+        ") SELECT CASE WHEN is_rendition THEN 'renditions'"
+        "              WHEN in_bin THEN 'deleted' ELSE 'active' END AS class,"
+        "         COALESCE(SUM(size), 0), COUNT(DISTINCT uid), COUNT(*)"
+        "    FROM classified GROUP BY 1;";
+
+    PGresult* res = PQexec(pg_conn, sql.c_str());
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        const std::string err = PQerrorMessage(pg_conn);
+        PQclear(res);
+        connection_pool_->release(conn);
+        return Result<TenantStorageSummary>::err("Failed to measure tenant storage: " + err);
+    }
+    TenantStorageSummary out;
+    for (int i = 0; i < PQntuples(res); ++i) {
+        const std::string cls = PQgetvalue(res, i, 0);
+        TenantStorageClass c;
+        c.bytes    = std::strtoll(PQgetvalue(res, i, 1), nullptr, 10);
+        c.files    = std::strtoll(PQgetvalue(res, i, 2), nullptr, 10);
+        c.versions = std::strtoll(PQgetvalue(res, i, 3), nullptr, 10);
+        if (cls == "renditions")   out.renditions = c;
+        else if (cls == "deleted") out.deleted = c;
+        else                       out.active = c;
+    }
+    PQclear(res);
+    connection_pool_->release(conn);
+    return Result<TenantStorageSummary>::ok(out);
+}
+
 } // namespace fileengine

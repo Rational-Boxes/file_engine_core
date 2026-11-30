@@ -118,7 +118,7 @@ enum class Capability {
     Restore,         // RestoreToVersion
     Acl,             // GrantPermission, RevokePermission, GetResourceAcls
     Roles,           // role create/delete/assign/remove and the role queries, ListClaims
-    Admin,           // GetStorageUsage, TriggerSync
+    Admin,           // GetStorageUsage, GetTenantStorage, TriggerSync (retired)
     Destroy,         // PurgeOldVersions — compacts history, preserves current state
     // True delete, kept apart from Destroy on purpose. They are different
     // powers: a version cull is storage housekeeping that preserves the current

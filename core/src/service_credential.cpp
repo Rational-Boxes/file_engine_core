@@ -243,6 +243,7 @@ const std::map<std::string, Capability>& method_map() {
         {"ListClaims",                Capability::Roles},
 
         {"GetStorageUsage",           Capability::Admin},
+        {"GetTenantStorage",          Capability::Admin},
         {"TriggerSync",               Capability::Admin},
 
         // GetTenantState is READ, not Admin, and the choice matters. EVERY door

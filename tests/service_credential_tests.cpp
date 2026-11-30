@@ -187,6 +187,7 @@ static void test_methods_map_to_their_capability() {
         {"/fileengine_rpc.FileService/GrantPermission",          Capability::Acl},
         {"/fileengine_rpc.FileService/CreateRole",               Capability::Roles},
         {"/fileengine_rpc.FileService/TriggerSync",              Capability::Admin},
+        {"/fileengine_rpc.FileService/GetTenantStorage",         Capability::Admin},
         {"/fileengine_rpc.FileService/PurgeOldVersions",         Capability::Destroy},
         {"/fileengine_rpc.FileService/ListAccountabilityRecords", Capability::Accountability},
     };

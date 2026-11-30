@@ -19,7 +19,9 @@
 #include <grpcpp/grpcpp.h>
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -218,6 +220,13 @@ public:
                                 const fileengine_rpc::StorageUsageRequest* request,
                                 fileengine_rpc::StorageUsageResponse* response) override;
 
+    // The caller's own tenant, by class (F4). Cached per tenant for
+    // kTenantStorageCacheSeconds: the measurement is a full scan.
+    grpc::Status GetTenantStorage(grpc::ServerContext* context,
+                                  const fileengine_rpc::TenantStorageRequest* request,
+                                  fileengine_rpc::TenantStorageResponse* response) override;
+    static constexpr std::int64_t kTenantStorageCacheSeconds = 300;
+
     // The doors' login check (§3.4c). Read-only; changes nothing.
     grpc::Status GetTenantState(grpc::ServerContext* context,
                                 const fileengine_rpc::TenantStateRequest* request,
@@ -255,6 +264,9 @@ private:
     std::shared_ptr<TenantManager> tenant_manager_;
     std::shared_ptr<AclManager> acl_manager_;
     std::unique_ptr<StorageTracker> storage_tracker_;
+
+    std::mutex tenant_storage_mu_;
+    std::map<std::string, fileengine_rpc::TenantStorageResponse> tenant_storage_cache_;
     std::shared_ptr<IAuditSink> audit_sink_;  // durable audit emitter (§5); may be null
 
     // Emit a permission-category audit entry (§3). Returns true if the entry was
