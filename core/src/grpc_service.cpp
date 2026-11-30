@@ -2394,13 +2394,11 @@ grpc::Status GRPCFileService::GetStorageUsage(grpc::ServerContext* context,
             response->set_available_space(usage.available_space_bytes);
             response->set_usage_percentage(usage.usage_percentage);
         } else {
-            // Fallback to simulated values if storage tracker is not available
-            response->set_success(true);
-            response->set_error("");
-            response->set_total_space(1024 * 1024 * 1024);  // 1GB
-            response->set_used_space(512 * 1024 * 1024);    // 512MB
-            response->set_available_space(512 * 1024 * 1024); // 512MB
-            response->set_usage_percentage(0.5); // 50%
+            // No tracker: say so. This used to invent 1 GB / 50%, which a page
+            // then showed as if it had been measured.
+            response->set_success(false);
+            response->set_error("storage tracking is not available on this node");
+            return grpc::Status::OK;
         }
 
         SERVER_LOG_INFO("GRPCService", "GetStorageUsage successful for tenant: " + tenant);
@@ -2411,6 +2409,62 @@ grpc::Status GRPCFileService::GetStorageUsage(grpc::ServerContext* context,
         return grpc::Status(grpc::StatusCode::INTERNAL, e.what());
     }
 
+    return grpc::Status::OK;
+}
+
+grpc::Status GRPCFileService::GetTenantStorage(grpc::ServerContext* /*context*/,
+                                             const fileengine_rpc::TenantStorageRequest* request,
+                                             fileengine_rpc::TenantStorageResponse* response) {
+    if (auto denied = service_auth_guard(); !denied.ok()) return denied;
+
+    // The tenant is the caller's own, from the authenticated context. A request
+    // naming another tenant is refused rather than quietly answered for the
+    // caller's: the figures are the caller's business only.
+    const std::string tenant = get_tenant_from_auth_context(request->auth());
+    if (!request->tenant().empty() && request->tenant() != tenant) {
+        response->set_success(false);
+        response->set_error("tenant does not match the caller");
+        return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, "tenant does not match the caller");
+    }
+
+    const std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
+    {
+        std::lock_guard<std::mutex> lock(tenant_storage_mu_);
+        auto it = tenant_storage_cache_.find(tenant);
+        if (it != tenant_storage_cache_.end() &&
+            now - it->second.measured_at() < kTenantStorageCacheSeconds) {
+            *response = it->second;
+            return grpc::Status::OK;
+        }
+    }
+
+    auto tenant_context = tenant_manager_->get_tenant_context(tenant);
+    auto* db = tenant_context ? dynamic_cast<Database*>(tenant_context->db.get()) : nullptr;
+    if (!db) {
+        response->set_success(false);
+        response->set_error("Tenant context not found or database unavailable");
+        return grpc::Status::OK;
+    }
+    auto r = db->tenant_storage_summary(tenant);
+    if (!r.success) {
+        SERVER_LOG_ERROR("GRPCService", "GetTenantStorage failed for " + tenant + ": " + r.error);
+        response->set_success(false);
+        response->set_error(r.error);
+        return grpc::Status::OK;
+    }
+    auto fill = [](fileengine_rpc::TenantStorageClass* out, const Database::TenantStorageClass& c) {
+        out->set_bytes(c.bytes);
+        out->set_files(c.files);
+        out->set_versions(c.versions);
+    };
+    response->set_success(true);
+    fill(response->mutable_active(), r.value.active);
+    fill(response->mutable_deleted(), r.value.deleted);
+    fill(response->mutable_renditions(), r.value.renditions);
+    response->set_measured_at(now);
+
+    std::lock_guard<std::mutex> lock(tenant_storage_mu_);
+    tenant_storage_cache_[tenant] = *response;
     return grpc::Status::OK;
 }
 
@@ -2751,25 +2805,18 @@ grpc::Status GRPCFileService::ListAccountabilityRecords(
     return grpc::Status::OK;
 }
 
-grpc::Status GRPCFileService::TriggerSync(grpc::ServerContext* context,
-                                         const fileengine_rpc::TriggerSyncRequest* request,
+grpc::Status GRPCFileService::TriggerSync(grpc::ServerContext* /*context*/,
+                                         const fileengine_rpc::TriggerSyncRequest* /*request*/,
                                          fileengine_rpc::TriggerSyncResponse* response) {
-    // Service authentication + capability gating. The interceptor made the
-    // decision in one place; this returns it. See CallerContext::verdict —
-    // a gRPC server interceptor cannot reject the RPC itself.
     if (auto denied = service_auth_guard(); !denied.ok()) return denied;
-
-    SERVER_LOG_DEBUG("GRPCService", "TriggerSync called for tenant: " + request->tenant());
-    std::string tenant = request->tenant();
-    auto auth_context = request->auth();
-
-    // In a real implementation, we would trigger a sync operation here
-    // For this example, we'll just return success to indicate the call was accepted
-    response->set_success(true);
-    response->set_error("");
-    SERVER_LOG_INFO("GRPCService", "TriggerSync successful for tenant: " + tenant);
-
-    return grpc::Status::OK;
+    // Retired (F3). It never did anything: it answered success and started no
+    // work. The object-store sync loop already runs for every tenant on its own
+    // interval, and a real per-tenant trigger would let any tenant cause bucket
+    // scans for all of them. Sync health is in the core's metrics.
+    response->set_success(false);
+    response->set_error("TriggerSync is retired: object-store sync runs automatically");
+    return grpc::Status(grpc::StatusCode::UNIMPLEMENTED,
+                        "TriggerSync is retired: object-store sync runs automatically");
 }
 
 // Role management implementations

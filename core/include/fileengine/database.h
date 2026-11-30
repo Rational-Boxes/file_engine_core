@@ -313,6 +313,26 @@ public:
     // from "I am reading a replica that has not caught up" (§4.3).
     Result<std::int64_t> accountability_head_seq(const std::string& tenant);
 
+    // One tenant's own stored content, by class (F4). The same classification
+    // as the deployment console's usage accounting (STORAGE_SQL in
+    // admin_master_control/accounting_store.py), so the System page and the
+    // bill always agree:
+    //   renditions — a file whose parent is a FILE (previews, markup, ...)
+    //   deleted    — in the bin: deleted, or under a deleted folder
+    //   active     — everything else
+    // Folders hold no bytes and are not counted; erased files are excluded.
+    struct TenantStorageClass {
+        std::int64_t bytes = 0;
+        std::int64_t files = 0;
+        std::int64_t versions = 0;
+    };
+    struct TenantStorageSummary {
+        TenantStorageClass active;
+        TenantStorageClass deleted;
+        TenantStorageClass renditions;
+    };
+    Result<TenantStorageSummary> tenant_storage_summary(const std::string& tenant);
+
     // Connection info access for administrative operations
     std::string get_connection_info() const;
 

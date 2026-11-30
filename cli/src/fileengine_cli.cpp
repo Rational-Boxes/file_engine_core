@@ -86,8 +86,8 @@ using fileengine_rpc::StorageUsageRequest;
 using fileengine_rpc::StorageUsageResponse;
 using fileengine_rpc::PurgeOldVersionsRequest;
 using fileengine_rpc::PurgeOldVersionsResponse;
-using fileengine_rpc::TriggerSyncRequest;
-using fileengine_rpc::TriggerSyncResponse;
+using fileengine_rpc::TenantStorageRequest;
+using fileengine_rpc::TenantStorageResponse;
 // Role management types
 using fileengine_rpc::CreateRoleRequest;
 using fileengine_rpc::CreateRoleResponse;
@@ -836,25 +836,29 @@ public:
         }
     }
 
-    bool trigger_sync(const std::string& user, const std::string& tenant = "default") {
-        TriggerSyncRequest request;
-        request.set_tenant(tenant);
+    bool tenant_usage(const std::string& user, const std::string& tenant = "default") {
+        TenantStorageRequest request;
         *request.mutable_auth() = create_auth_context(user, roles_, tenant);
 
-        TriggerSyncResponse response;
+        TenantStorageResponse response;
         grpc::ClientContext context;
         cli::attach_cli_token(context);
 
-        grpc::Status status = stub_->TriggerSync(&context, request, &response);
-
-        if (status.ok() && response.success()) {
-            std::cout << "✓ Triggered synchronization for tenant '" << tenant << "'" << std::endl;
-            return true;
-        } else {
-            std::cout << "✗ Failed to trigger synchronization: "
+        grpc::Status status = stub_->GetTenantStorage(&context, request, &response);
+        if (!status.ok() || !response.success()) {
+            std::cout << "✗ Failed to measure tenant storage: "
                       << (status.ok() ? response.error() : status.error_message()) << std::endl;
             return false;
         }
+        auto line = [](const char* label, const fileengine_rpc::TenantStorageClass& c) {
+            std::cout << "  " << label << c.bytes() << " bytes, " << c.files() << " files, "
+                      << c.versions() << " versions" << std::endl;
+        };
+        std::cout << "Storage for tenant '" << tenant << "':" << std::endl;
+        line("Active:                 ", response.active());
+        line("In the bin:             ", response.deleted());
+        line("Previews & renditions:  ", response.renditions());
+        return true;
     }
 
     bool purge_old_versions(const std::string& uid, int keep_count, const std::string& user, const std::string& tenant = "default") {
@@ -1501,8 +1505,8 @@ int main(int argc, char** argv) {
         std::cout << "  (Use -t or --tenant option to specify tenant)" << std::endl;
         std::cout << std::endl;
         std::cout << "Diagnostic operations:" << std::endl;
-        std::cout << "  usage                                 - Show storage usage statistics" << std::endl;
-        std::cout << "  sync                                  - Trigger synchronization" << std::endl;
+        std::cout << "  usage                                 - Show the node's cache disk usage" << std::endl;
+        std::cout << "  tenant_usage                          - Show this tenant's stored content" << std::endl;
         std::cout << "  purge <uid> <keep_count>              - Purge old versions, keeping the N most recent" << std::endl;
         std::cout << "  (Use -t or --tenant option to specify tenant)" << std::endl;
         return 0;
@@ -1680,8 +1684,13 @@ int main(int argc, char** argv) {
     else if (command == "usage" && argc - arg_offset == 1) {  // command only
         client.storage_usage(user, tenant);
     }
-    else if (command == "sync" && argc - arg_offset == 1) {  // command only
-        client.trigger_sync(user, tenant);
+    else if (command == "tenant_usage" && argc - arg_offset == 1) {  // command only
+        client.tenant_usage(user, tenant);
+    }
+    else if (command == "sync") {
+        // Retired (F3): the server never did anything with it.
+        std::cout << "✗ 'sync' is retired: object-store sync runs automatically." << std::endl;
+        return 1;
     }
     else if (command == "purge" && argc - arg_offset == 3) {  // command + 2 args
         try {
