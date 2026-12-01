@@ -14,6 +14,9 @@ find_package(PkgConfig REQUIRED)
 if(PkgConfig_FOUND)
     pkg_check_modules(GRPCPP REQUIRED grpc++)
     pkg_check_modules(LIBPQ REQUIRED libpq)
+    # The CLI's role lookups read the directory (cli_directory.cpp). Only the
+    # CLI links LDAP; the server does not.
+    pkg_check_modules(LDAP REQUIRED ldap)
 endif()
 
 find_package(Protobuf REQUIRED)
@@ -31,6 +34,7 @@ add_executable(fileengine_cli
         src/fileengine_cli.cpp
     src/cli_token.cpp
     src/service_admin.cpp
+    src/cli_directory.cpp
 )
 
 # Include directories
@@ -52,6 +56,8 @@ target_link_libraries(fileengine_cli
     Threads::Threads
     ${CMAKE_DL_LIBS}
     ${LIBPQ_LIBRARIES}
+    ${LDAP_LIBRARIES}
+    lber
     pthread
 )
 

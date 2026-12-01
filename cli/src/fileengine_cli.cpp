@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <optional>
 #include <grpcpp/grpcpp.h>
 
 // Include generated gRPC files (resolved via target_include_directories)
@@ -33,6 +34,7 @@
 // headers here drags fileengine::FileType into scope alongside the proto's, and
 // every unqualified use in this file silently changes meaning.
 #include "service_admin.h"
+#include "cli_directory.h"
 
 using fileengine_rpc::FileService;
 using fileengine_rpc::MakeDirectoryRequest;
@@ -151,10 +153,27 @@ class FileEngineClient {
 private:
     std::unique_ptr<fileengine_rpc::FileService::Stub> stub_;
     std::vector<std::string> roles_;  // Roles passed from command line
+    std::optional<cli::directory::Directory> directory_;
+
+    static void print_list(const std::vector<std::string>& items, const char* empty) {
+        if (items.empty()) { std::cout << "  " << empty << std::endl; return; }
+        for (const auto& i : items) std::cout << "  - " << i << std::endl;
+    }
+
+    static void note_core_table() {
+        std::cerr << "note: FILEENGINE_LDAP_ENDPOINT is not set, so this read the core's role table, "
+                     "which does not hold the directory's membership." << std::endl;
+    }
 
 public:
     FileEngineClient(std::shared_ptr<grpc::Channel> channel, const std::vector<std::string>& initial_roles = {})
         : stub_(fileengine_rpc::FileService::NewStub(channel)), roles_(initial_roles) {}
+
+    // Where list_roles / list_users / list_all_roles read membership. Membership
+    // lives in the directory; the core's role table does not hold it (roles
+    // travel on each request), so without one these answer from that table,
+    // which is normally empty, and say so.
+    void set_directory(std::optional<cli::directory::Directory> dir) { directory_ = std::move(dir); }
 
     // Helper function to create auth context with user, roles, and tenant
     AuthenticationContext create_auth_context(const std::string& user, const std::vector<std::string>& roles = {}, const std::string& tenant = "default", const std::vector<std::string>& claims = {}) {
@@ -1134,6 +1153,18 @@ public:
     }
 
     bool list_roles_for_user(const std::string& user, const std::string& requesting_user, const std::string& tenant = "default") {
+        if (directory_) {
+            try {
+                auto roles = directory_->rolesForUser(user, tenant);
+                std::cout << "Roles for user '" << user << "' in tenant '" << tenant << "':" << std::endl;
+                print_list(roles, "(not a member of this tenant)");
+                return true;
+            } catch (const cli::directory::Error& e) {
+                std::cout << "✗ Failed to get roles for user '" << user << "' in tenant '" << tenant << "': " << e.what() << std::endl;
+                return false;
+            }
+        }
+        note_core_table();
         GetRolesForUserRequest request;
         request.set_user(user);
         *request.mutable_auth() = create_auth_context(requesting_user, roles_, tenant);
@@ -1161,6 +1192,20 @@ public:
     }
 
     bool list_users_for_role(const std::string& role, const std::string& requesting_user, const std::string& tenant = "default") {
+        if (directory_) {
+            try {
+                auto m = directory_->usersForRole(role, tenant);
+                std::cout << "Users in role '" << role << "' in tenant '" << tenant << "':" << std::endl;
+                print_list(m.users, "(no users in this role)");
+                if (m.truncated)
+                    std::cout << "  (first " << m.users.size() << " shown; the role has more)" << std::endl;
+                return true;
+            } catch (const cli::directory::Error& e) {
+                std::cout << "✗ Failed to get users for role '" << role << "' in tenant '" << tenant << "': " << e.what() << std::endl;
+                return false;
+            }
+        }
+        note_core_table();
         GetUsersForRoleRequest request;
         request.set_role(role);
         *request.mutable_auth() = create_auth_context(requesting_user, roles_, tenant);
@@ -1188,6 +1233,18 @@ public:
     }
 
     bool list_all_roles(const std::string& requesting_user, const std::string& tenant = "default") {
+        if (directory_) {
+            try {
+                auto roles = directory_->allRoles(tenant);
+                std::cout << "All roles in tenant '" << tenant << "':" << std::endl;
+                print_list(roles, "(no roles defined)");
+                return true;
+            } catch (const cli::directory::Error& e) {
+                std::cout << "✗ Failed to get all roles in tenant '" << tenant << "': " << e.what() << std::endl;
+                return false;
+            }
+        }
+        note_core_table();
         GetAllRolesRequest request;
         *request.mutable_auth() = create_auth_context(requesting_user, roles_, tenant);
 
@@ -1499,9 +1556,11 @@ int main(int argc, char** argv) {
         std::cout << "  delete_role <role>                    - Delete a role" << std::endl;
         std::cout << "  assign_role <user> <role>             - Assign user to a role" << std::endl;
         std::cout << "  remove_role <user> <role>             - Remove user from a role" << std::endl;
-        std::cout << "  list_roles <user>                     - List roles for a user" << std::endl;
+        std::cout << "  list_roles <user>                     - List roles for a user (uid or email)" << std::endl;
         std::cout << "  list_users <role>                     - List users in a role" << std::endl;
         std::cout << "  list_all_roles                        - List all roles" << std::endl;
+        std::cout << "  (The three list_* read the directory: FILEENGINE_LDAP_ENDPOINT, _BIND_DN," << std::endl;
+        std::cout << "   _BIND_PASSWORD, _USER_BASE, _TENANT_BASE, from the environment or .env.)" << std::endl;
         std::cout << "  (Use -t or --tenant option to specify tenant)" << std::endl;
         std::cout << std::endl;
         std::cout << "Diagnostic operations:" << std::endl;
@@ -1521,6 +1580,7 @@ int main(int argc, char** argv) {
 
     auto channel = grpc::CreateChannel(server_address, grpc::InsecureChannelCredentials());
     fileengine::FileEngineClient client(channel, roles);
+    if (auto dcfg = cli::directory::Config::from(config)) client.set_directory(cli::directory::Directory(*dcfg));
 
     std::string command = argv[arg_offset];
 
