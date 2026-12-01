@@ -6,7 +6,7 @@ pkgdesc="A distributed virtual filesystem with horizontal scaling and hybrid clo
 arch=('x86_64')
 url="https://github.com/fileengine/fileengine-core"
 license=('MIT')
-depends=('postgresql' 'openssl' 'zlib' 'aws-sdk-cpp' 'grpc' 'protobuf' 'curl' 'libuuid')
+depends=('postgresql' 'openssl' 'zlib' 'aws-sdk-cpp' 'grpc' 'protobuf' 'curl' 'libuuid' 'libldap')
 makedepends=('cmake' 'gcc' 'make')
 
 source=("fileengine-core-${pkgver}.tar.gz::https://github.com/fileengine/fileengine-core/archive/v${pkgver}.tar.gz")

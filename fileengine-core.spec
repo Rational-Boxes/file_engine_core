@@ -23,6 +23,8 @@ BuildRequires:  grpc-devel, protobuf-devel, protobuf-compiler
 BuildRequires:  aws-sdk-cpp-core-devel
 BuildRequires:  aws-sdk-cpp-storage-devel
 BuildRequires:  libcurl-devel, libuuid-devel
+# fileengine_cli reads role membership from the directory (the server does not link it)
+BuildRequires:  openldap-devel
 # Redis event emission (-DFILEENGINE_ENABLE_EVENTS=ON) links hiredis; required so
 # the packaged server can publish fileengine:events for the preview/AI pipeline.
 BuildRequires:  hiredis-devel

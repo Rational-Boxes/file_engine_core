@@ -672,6 +672,14 @@ set_tests_properties(thread_lifecycle_stress PROPERTIES LABELS "stress;lifecycle
 #   ctest                   everything registered
 # ---------------------------------------------------------------------------
 
+# The CLI's directory rules (cli/src/cli_directory.cpp). Only this test and the
+# CLI link LDAP; the server does not.
+pkg_check_modules(CLI_LDAP REQUIRED ldap)
+add_executable(test_cli_directory_rules test_cli_directory_rules.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../cli/src/cli_directory.cpp)
+target_include_directories(test_cli_directory_rules PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cli/src)
+target_link_libraries(test_cli_directory_rules ${CLI_LDAP_LIBRARIES} lber)
+
 # Pure unit tests — mocks and in-process logic, no database, no object store.
 foreach(t
     test_acl_group_role_permissions
@@ -687,7 +695,8 @@ foreach(t
     crypto_stream_tests
     compression_policy_tests
     tenant_state_tests
-    storage_format_v2_tests)
+    storage_format_v2_tests
+    test_cli_directory_rules)
   add_test(NAME ${t} COMMAND ${t})
   set_tests_properties(${t} PROPERTIES LABELS "unit" TIMEOUT 120)
 endforeach()
