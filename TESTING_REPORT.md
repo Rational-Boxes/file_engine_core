@@ -9,8 +9,8 @@ cd build && make -j4                      # existing Release build directory
 ctest --output-on-failure                 # everything (serially; do NOT use ctest -j, see below)
 ctest -L unit                             # no infrastructure
 ctest -L fuzz                             # the seeded fuzz suite only
-ctest -L known_bug                        # pinned product bugs (pass while the bug exists)
-python3 tests/mutation/run_mutations.py   # curated mutation harness (all 26 cases)
+ctest -L regression                       # B1-B4 regressions (formerly the known_bug pins; none are left)
+python3 tests/mutation/run_mutations.py   # curated mutation harness (all 33 cases)
 python3 tests/mutation/run_mutations.py M05 M13   # selected cases
 FUZZ_ITERATIONS=2000 FUZZ_SEED=7 ./build/tests/fuzz_parsers_tests
 ```
@@ -105,10 +105,10 @@ targets at the end. `git status` showed `core/` and `cli/` clean after the run.
 | `escapeFilter` / `escapeRdn` (lossless + no bare metacharacters), `effectiveRoles` never emits reserved roles | test_cli_directory_rules | 200 (also 5000) | all adversarial strings, injection seeds `x)(\|(uid=*` | clean |
 | `.env` string value parse (FILEENGINE_PG_HOST) vs documented trim/quote rules, with junk lines | test_config_precedence | 100 | NUL, invalid UTF-8, 100k lines, comments containing the key | clean |
 
-## Product bugs found (pinned; each passes while the bug exists and FAILS once fixed)
+## Product bugs found (all six FIXED on `fix/hardening-findings`; see "Resolved" below)
 
-Pinned with `PASS_REGULAR_EXPRESSION "\[BUG\]"`: when the bug is fixed the test stops printing `[BUG]` and ctest
-reports it failed, at which point remove the pin. None of these were fixed.
+Originally pinned with `PASS_REGULAR_EXPRESSION "\[BUG\]"`. The pins are gone: B1-B4 are now the ordinary
+`regression_*` tests and B5/B6 are two normal cases inside `test_security_acl`. The table records the bugs as found.
 
 | test | bug | severity / reachability |
 |---|---|---|
@@ -129,8 +129,85 @@ empty final block's tag are unauthenticated, but changing them does not change t
 
 ## Remaining gaps / recommendations
 
-- Run the DB-backed live suites against a real :5434 Postgres. None of them ran in this session.
 - Delete the 13 unbuilt `tests/*.cpp` files and the root-level `test_*.cpp` files, or register them; update `CLAUDE.md`'s test table.
 - The shell suites still depend on CLI output markers (the CLI exits 0 on refusal, a known open product decision).
-- Mutation coverage is curated (26 cases). The gRPC handler layer (`grpc_service.cpp`) and `database.cpp` have no
+- Mutation coverage is curated (33 cases). The gRPC handler layer (`grpc_service.cpp`) and `database.cpp` have no
   hermetic tests and no mutants, because they need a live DB or server.
+
+## Resolved (fix/hardening-findings, 2026-12-30)
+
+| bug | fix |
+|---|---|
+| **B5** (P0, fail-open) | `core/src/acl_manager.cpp` `calculate_effective_permissions`: only `effect == ALLOW` grants. Any other value, DENY or an unknown number, counts as a DENY in its tier. Schema: `core/src/database.cpp` adds `CHECK acls_effect_valid (effect IN (0,1)) NOT VALID`. It is additive and idempotent: `pg_constraint` is looked up first and `duplicate_object` is swallowed. It is also non-fatal like the other constraint migrations, and NOT VALID, so an existing stray row cannot make startup fail. |
+| **B6** | `core/src/acl_manager.cpp` `ancestors_readable` walks with `get_file_by_uid_include_deleted`, so a soft-deleted resource is still subject to parent traversal. The documented model settles this: "a DENY READ on a folder hides its whole subtree" (ACL defaults) and "Parent-traversal ... fails closed" (`design_documents/SECURITY_REVIEW_2026-07.md`), with no exception for deleted items. Effect: a user denied READ on a folder can no longer UNDELETE or VIEW_VERSIONS a trashed file inside it. |
+| **B4** | `core/src/config_loader.cpp`: every numeric key goes through `cfg_int`/`cfg_ll`/`cfg_size`/`cfg_fraction`. The whole trimmed value must be a number in the key's range, or `load_config` throws `invalid configuration: KEY='value' must be ...`. `core/src/server.cpp` and `cli/src/service_admin.cpp` catch it, print it and exit 1 instead of calling `terminate()`. |
+| **B1** | `core/src/storage_format_v2.cpp` `Reader::read_range`: the clamp is `length > total - offset`, which cannot wrap. |
+| **B2** | `core/src/accountability.cpp` `detail_from_json`: an unsigned integer above INT64_MAX is refused, not wrapped. |
+| **B3** | `core/src/accountability.cpp` `json_quote`: overlong forms, encoded surrogates and code points above U+10FFFF become U+FFFD per byte, matching Python's `bytes.decode(errors="replace")` for these inputs. |
+
+Tests: the 6 pins became normal tests. The ACL fuzz oracle now also draws effects 2 and -1, treated as DENY.
+`regression_config_numeric_validation` also checks that valid values (`+50052`, padding, `0.5`, format `2`) are still
+accepted, and `regression_canonical_invalid_utf8` checks the valid boundary code points either side of each refusal.
+`tests/test_acl_rbac_comprehensive.cpp`'s mock returned nothing from `get_file_by_uid_include_deleted`, which would
+have switched traversal off silently under the B6 fix. It now mirrors `get_file_by_uid`.
+`tests/accountability_live_tests.cpp` `test_tenant_chains_are_independent` never registered its two tenants for
+teardown, so every run leaked two schemas and two `public.tenants` rows. It now registers them. About 90 rows from
+earlier runs are still in the dev DB and were left alone, because they were not created in this session.
+
+Mutation: M17 was retargeted to the new clamp line, and M27-M33 were added (B5, B6, B1, B2, B3, and B4 twice:
+trailing junk and range). **33/33 killed, 0 survived.**
+
+Verified against the dev Postgres (:5434) with a throwaway schema `fixverify_fec_effect_<pid>`, which was dropped
+afterwards. With an existing `effect=2` row present, the migration succeeds and the constraint is left unvalidated.
+Running it a second time is a no-op. A new `effect=3` insert is refused and `effect=1` is accepted. The live suites'
+own tenant schemas also showed the constraint after `create_tenant_schema`.
+
+### Test results after (serial `ctest`, dev Postgres :5434 + MinIO :9000 + Redis :6379 up, core/services stopped)
+
+44 registered: **41 passed, 0 failed, 3 skipped.** Every live suite now passes:
+`storage_pipeline`, `tenant_state`, `acl_root_inheritance`, `storage_range`, `storage_write_path_parity`,
+`copy_restore`, `version_id_clash`, `accountability`, `acl_subtree`, `tenant_storage`, `service_bootstrap_e2e`,
+`pool_lifecycle`, `multipart_abort_integration` and `test_s3_integration`. The skips:
+`thread_lifecycle_stress` and `load_stress` need the running FileEngine stack, which was not started per the brief.
+`service_bootstrap_live_tests` skipped by its own precondition. Its e2e sibling passed.
+Fuzz: default seed, plus `FUZZ_ITERATIONS=1000` with `FUZZ_SEED=7` and `FUZZ_SEED=424242`, all clean for
+`fuzz_parsers_tests`, `test_security_acl`, `test_cli_directory_rules` and `test_config_precedence`.
+The shell suites (`test_permissions.sh` and others) still need a running core and were not run.
+
+### Deploy notes
+
+- **Production config must parse.** The core, and `fileengine_cli service-token`, now REFUSE TO START on a malformed
+  or out-of-range numeric setting. Before this change such a value was silently truncated, wrapped or zeroed. Check
+  these keys in the production env (`.env`, `/etc/fileengine/core.conf`, container env):
+  `FILEENGINE_PG_PORT`, `FILEENGINE_PG_REPLICA_PORT`, `FILEENGINE_GRPC_PORT`, `FILEENGINE_HTTP_METRICS_PORT`,
+  `FILEENGINE_REDIS_PORT`/`REDDIS_PORT` (all 1-65535), `FILEENGINE_REDIS_DB`/`REDDIS_DB` (>= 0),
+  `FILEENGINE_HTTP_THREAD_POOL` (1-4096), `FILEENGINE_STORAGE_WRITE_FORMAT` (1 or 2; `atoi` used to turn junk into 0,
+  which wrote v1), `FILEENGINE_S3_RETRY_SECONDS` (>= 1), `FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION`,
+  `FILEENGINE_SERVICE_MAP_CACHE_TTL`, `FILEENGINE_LOG_RETENTION_DAYS` (>= 0), `FILEENGINE_LOG_ROTATION_SIZE_MB` (>= 1),
+  `FILEENGINE_MAX_CACHE_SIZE_MB` (>= 0), `FILEENGINE_EVENTS_STREAM_MAXLEN`, `FILEENGINE_AUDIT_STREAM_MAXLEN`,
+  `FILEENGINE_EVENTS_OUTBOX_CAPACITY` (>= 1), `FILEENGINE_CACHE_THRESHOLD` (finite, 0-1).
+  `parse_env_file` does not strip inline comments, so `FILEENGINE_PG_PORT=5432 # db` used to read as 5432 and is now
+  refused. A read-only check of `scripts/Ansible` (roles + inventory) found only plain values, for example
+  `fileengine_core_storage_write_format: 2`, so it should pass. Production itself was not read.
+- Schema: on first start each tenant's `acls` table gets `acls_effect_valid` (NOT VALID). The brief ALTER TABLE lock
+  is taken once per tenant. To find pre-existing stray rows (the evaluator now treats them as DENY):
+  `SELECT * FROM <schema>.acls WHERE effect NOT IN (0,1)`.
+- Behaviour: a user denied READ on a folder can no longer undelete, or list the versions of, a trashed file inside
+  it (B6). Admin bypasses are unchanged.
+
+### Decisions needed
+
+- None blocking. One choice was made rather than asked: an unknown effect is a **DENY in its tier** rather than an
+  ignored row. Both options fail closed for the row's own grant. DENY also stops the read-by-default fall-through and
+  a less specific ALLOW, which is the stricter reading of "fail closed". The GROUP precedent ignores rows, so
+  "ignore" would also be defensible. Flipping this is a one-line change (M27 pins the current choice).
+
+### Still open
+
+- The tenant_admin bypass accepts undefined permission bits (observation above, unpinned). It is harmless while no
+  operation checks an undefined bit. No fix was made because it is not a pinned bug and changing bypass semantics
+  needs a decision.
+- `json_quote` emits one U+FFFD per byte of a TRUNCATED multi-byte sequence (for example a lone `E2 82` at the end).
+  Python's maximal-subpart rule emits one. This is a cross-repo hash detail that predates B3 and is unreachable from
+  Postgres UTF8 columns.
+- Restored (undeleted) folders still do not re-inherit root rules (separate known follow-up, not this branch).

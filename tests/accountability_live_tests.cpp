@@ -664,6 +664,10 @@ static void test_tenant_chains_are_independent(Database& db) {
     std::cout << "test_tenant_chains_are_independent\n";
     const std::string a = unique_tenant("iso_a");
     const std::string b = unique_tenant("iso_b");
+    // Registered for teardown: these two used to leak a schema and a tenants
+    // row on every run (about 90 pairs had piled up in the dev database).
+    created_tenants().push_back(a);
+    created_tenants().push_back(b);
     CHECK(db.create_tenant_schema(a, AccountabilityContext::system()).success, "tenant a");
     CHECK(db.create_tenant_schema(b, AccountabilityContext::system()).success, "tenant b");
 
