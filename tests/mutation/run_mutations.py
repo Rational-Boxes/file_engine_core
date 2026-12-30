@@ -275,6 +275,11 @@ CASES: list[Case] = [
          "    if (false) {\n        SERVER_LOG_WARN",
          ["tenant_state_live_tests"],
          "D1: the tenant manager builds a context (and a storage dir) for a non-name"),
+    Case("M44", "core/src/service_auth_interceptor.cpp",
+         "request.GetReflection()->GetString(request, top) == kGlobalChainKey) {",
+         "request.GetReflection()->GetString(request, top) == std::string(\"x-never\")) {",
+         ["tenant_name_interceptor_tests"],
+         "the global accountability chain key is refused, so audit cannot drain the global chain"),
 ]
 
 # ctest name -> make target (only where they differ)

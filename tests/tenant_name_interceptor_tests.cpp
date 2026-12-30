@@ -42,6 +42,14 @@ public:
         resp->set_error(req->tenant() + "|" + req->auth().tenant());   // echo what the handler saw
         return grpc::Status::OK;
     }
+    grpc::Status ListAccountabilityRecords(grpc::ServerContext*,
+                                           const fileengine_rpc::ListAccountabilityRecordsRequest* req,
+                                           fileengine_rpc::ListAccountabilityRecordsResponse* resp) override {
+        if (auto denied = service_auth_guard(); !denied.ok()) return denied;
+        resp->set_success(true);
+        resp->set_error(req->tenant());
+        return grpc::Status::OK;
+    }
     grpc::Status MakeDirectory(grpc::ServerContext*, const fileengine_rpc::MakeDirectoryRequest* req,
                                fileengine_rpc::MakeDirectoryResponse* resp) override {
         if (auto denied = service_auth_guard(); !denied.ok()) return denied;
@@ -122,6 +130,30 @@ int main() {
     st = tenant_state("Beta", "ALPHA", &seen);
     check(st.ok() && seen == "beta|alpha", "both tenant fields are lower-cased, saw '" + seen + "'");
 
+    {   // The global accountability chain key is the ONE non-name allowed, and
+        // only as ListAccountabilityRecords' top-level tenant (audit_service
+        // drains the global chain with it before every queued event).
+        auto acct = [&](const std::string& top, const std::string& auth, std::string* seen_t) {
+            grpc::ClientContext ctx;
+            fileengine_rpc::ListAccountabilityRecordsRequest req;
+            fileengine_rpc::ListAccountabilityRecordsResponse resp;
+            req.set_tenant(top);
+            req.mutable_auth()->set_tenant(auth);
+            auto s2 = stub->ListAccountabilityRecords(&ctx, req, &resp);
+            if (seen_t) *seen_t = resp.error();
+            return s2;
+        };
+        st = acct("*global*", "default", &seen);
+        check(st.ok() && seen == "*global*", "the global chain key reaches ListAccountabilityRecords unchanged");
+        st = acct("Acme", "default", &seen);
+        check(st.ok() && seen == "acme", "a tenant chain is still lower-cased there");
+        st = acct("acme-drive", "default", nullptr);
+        check(st.error_code() == grpc::StatusCode::INVALID_ARGUMENT, "a non-name chain is still refused there");
+        st = acct("*global*", "*global*", nullptr);
+        check(st.error_code() == grpc::StatusCode::INVALID_ARGUMENT, "the global key is never an auth tenant");
+        st = tenant_state("*global*", "acme", nullptr);
+        check(st.error_code() == grpc::StatusCode::INVALID_ARGUMENT, "the global key is refused on any other RPC");
+    }
     {   // server-streaming: the request arrives with the call, like unary
         grpc::ClientContext ctx;
         fileengine_rpc::GetFileRequest req;

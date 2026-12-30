@@ -17,6 +17,7 @@
 
 #include "fileengine/server_logger.h"
 #include "fileengine/tenant_name.h"
+#include "fileengine/accountability.h"
 
 #include <google/protobuf/descriptor.h>
 #include <google/protobuf/message.h>
@@ -69,7 +70,20 @@ bool check_tenant_field(google::protobuf::Message& m, const std::string& where, 
 
 grpc::Status check_request_tenants(google::protobuf::Message& request) {
     std::string error;
-    if (!check_tenant_field(request, "tenant", error))
+    // ListAccountabilityRecords names its chain in the top-level `tenant` field,
+    // and the global (tenant-lifecycle) chain is addressed by the reserved
+    // kGlobalChainKey. That key is deliberately NOT a tenant name (no tenant can
+    // ever be called it), and the handler never turns it into a schema, storage
+    // path or registry row, so it is the one non-name this field may carry.
+    // Refusing it stopped audit_service draining the global chain, which every
+    // queued audit event waits on.
+    const auto* top = request.GetDescriptor()->FindFieldByName("tenant");
+    if (top != nullptr && !top->is_repeated() &&
+        top->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_STRING &&
+        request.GetDescriptor()->name() == "ListAccountabilityRecordsRequest" &&
+        request.GetReflection()->GetString(request, top) == kGlobalChainKey) {
+        // fall through to the auth-context check only
+    } else if (!check_tenant_field(request, "tenant", error))
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, error);
     const auto* d = request.GetDescriptor();
     const auto* r = request.GetReflection();
