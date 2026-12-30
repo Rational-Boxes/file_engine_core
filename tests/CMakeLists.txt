@@ -1,3 +1,14 @@
+# assert() MUST stay live in tests, whatever the build type.
+#
+# The build directories are configured Release, which adds -DNDEBUG, and with
+# that every assert() in these executables compiled to nothing: nine registered
+# tests (transfer_tracker, file_culler, connection_router, crypto_stream, the
+# three role/ACL suites, version_selection, multipart_abort) printed "passed"
+# without evaluating a single one of their ~220 conditions. -UNDEBUG after the
+# build-type flags re-enables them for every target in this directory only; the
+# library and the server keep their Release flags.
+add_compile_options(-UNDEBUG)
+
 # Define test executables
 add_executable(test_acl_group_role_permissions test_acl_group_role_permissions.cpp)
 
@@ -530,7 +541,7 @@ target_include_directories(multipart_abort_integration PRIVATE
     ${GRPCPP_INCLUDE_DIRS}
 )
 add_test(NAME multipart_abort_integration COMMAND multipart_abort_integration)
-set_tests_properties(multipart_abort_integration PROPERTIES LABELS "integration")
+set_tests_properties(multipart_abort_integration PROPERTIES LABELS "integration" SKIP_RETURN_CODE 77)
 
 add_executable(file_culler_tests file_culler_tests.cpp)
 target_link_libraries(file_culler_tests
@@ -639,7 +650,7 @@ target_link_libraries(test_pool_lifecycle
 )
 add_test(NAME pool_lifecycle COMMAND test_pool_lifecycle)
 # Needs a database; skips cleanly without one, so it is safe in any environment.
-set_tests_properties(pool_lifecycle PROPERTIES LABELS "lifecycle" TIMEOUT 120)
+set_tests_properties(pool_lifecycle PROPERTIES LABELS "lifecycle" TIMEOUT 120 SKIP_RETURN_CODE 77)
 
 # Production-shaped stress: real uploads through the HTTP bridge while sampling
 # the core's monitoring endpoint, asserting every request completed, every
@@ -709,10 +720,11 @@ endforeach()
 # The define is now PUBLIC on the fileengine_core target, so every consumer of
 # the header agrees on the layout.
 #
-# Needs an S3 endpoint reachable at localhost:9000 (MinIO in dev).
+# Sends no request (asserts only refusals that need no server); skips (77)
+# only when built without the AWS SDK.
 add_test(NAME test_s3_integration COMMAND test_s3_integration)
 set_tests_properties(test_s3_integration PROPERTIES
-    LABELS "integration" TIMEOUT 120)
+    LABELS "integration" TIMEOUT 120 SKIP_RETURN_CODE 77)
 
 # Broader stress than thread_lifecycle_stress: this one hunts crashes and
 # soft-locks (restart detection, monitoring answerable under load, descriptor
@@ -821,3 +833,42 @@ target_link_libraries(tenant_storage_live_tests
 add_test(NAME tenant_storage_live_tests COMMAND tenant_storage_live_tests)
 set_tests_properties(tenant_storage_live_tests PROPERTIES
     LABELS "lifecycle" SKIP_RETURN_CODE 77)
+
+# ---------------------------------------------------------------------------
+# Seeded, bounded fuzzing of the pure parsing/validation units (no
+# infrastructure). FUZZ_ITERATIONS (default 200) and FUZZ_SEED (default
+# 20261230) are read from the environment; failures print the seed.
+# ---------------------------------------------------------------------------
+add_executable(fuzz_parsers_tests fuzz_parsers_tests.cpp)
+target_include_directories(fuzz_parsers_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../third_party
+    ${CMAKE_CURRENT_BINARY_DIR}/../core/generated/fileengine
+    ${LIBPQ_INCLUDE_DIRS} ${PROTOBUF_INCLUDE_DIRS} ${GRPCPP_INCLUDE_DIRS})
+target_link_libraries(fuzz_parsers_tests
+    fileengine_core proto_lib ${LIBPQ_LIBRARIES} ${GRPCPP_LIBRARIES} ${PROTOBUF_LIBRARIES} Threads::Threads)
+if(AWSSDK_FOUND)
+    target_link_libraries(fuzz_parsers_tests ${AWSSDK_LINK_LIBRARIES})
+endif()
+add_test(NAME fuzz_parsers_tests COMMAND fuzz_parsers_tests)
+set_tests_properties(fuzz_parsers_tests PROPERTIES LABELS "unit;fuzz" TIMEOUT 300)
+
+# ---------------------------------------------------------------------------
+# KNOWN PRODUCT BUGS (known_bugs_tests.cpp). Each mode asserts the documented
+# behaviour and prints "[BUG]" for every violation. The test PASSES only while
+# the bug is still present (PASS_REGULAR_EXPRESSION), so a fix makes it FAIL —
+# at which point delete the entry here and move the mode into the normal suite.
+# ---------------------------------------------------------------------------
+add_executable(known_bugs_tests known_bugs_tests.cpp)
+target_include_directories(known_bugs_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../core/include)
+target_link_libraries(known_bugs_tests fileengine_core ${LIBPQ_LIBRARIES})
+foreach(mode v2_range_length_overflow detail_int_overflow canonical_invalid_utf8 config_numeric_validation)
+  add_test(NAME known_bug_${mode} COMMAND known_bugs_tests ${mode})
+  set_tests_properties(known_bug_${mode} PROPERTIES
+      LABELS "unit;known_bug" TIMEOUT 60 PASS_REGULAR_EXPRESSION "\\[BUG\\]")
+endforeach()
+foreach(mode unknown-effect deleted-traversal)
+  add_test(NAME known_bug_acl_${mode} COMMAND test_security_acl --known-bug-${mode})
+  set_tests_properties(known_bug_acl_${mode} PROPERTIES
+      LABELS "unit;known_bug" TIMEOUT 60 PASS_REGULAR_EXPRESSION "\\[BUG\\]")
+endforeach()

@@ -35,17 +35,21 @@
 //
 // Hermetic: links fileengine_core + mock DB; run via `ctest -R test_security_acl`.
 
+#include <algorithm>
 #include <cassert>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "fileengine/IDatabase.h"
 #include "fileengine/acl_manager.h"
 #include "fileengine/types.h"
+
+#include "fuzz_support.h"
 
 // A stand-in acting identity for the mock-backed suites. The real path refuses
 // an operation whose actor is empty (PROPOSAL_accountability_record.md §5.1), so
@@ -644,7 +648,255 @@ void test_group_type_matches_nobody() {
     CHECK(can(acl, "F", "carol", {}, P_READ), "GROUP DENY affects nobody; USER ALLOW stands");
 }
 
-int main() {
+// Only system_admin's bypass reaches bits outside the defined permission set
+// (acl_manager.h: "(kAllPermissions & required) == required holds ... for
+// system_admin"). An erasure_admin who is also a tenant_admin — the normal
+// case — must not have an UNDEFINED bit satisfied by a bypass, destroy bit or
+// not. (Added to kill mutant M04: without it, dropping the destroy-data guard
+// from the tenant_admin arm was undetectable.)
+void test_no_bypass_but_system_admin_grants_undefined_bits() {
+    std::cout << "test_no_bypass_but_system_admin_grants_undefined_bits\n";
+    auto db = std::make_shared<MockDatabase>();
+    db->add_node("F", "", false);
+    AclManager acl(db);
+    const int kUndefined = 0x10000;   // above ERASE (0x4000); no Permission uses it
+    CHECK((kAllPermissions & kUndefined) == 0, "test premise: 0x10000 is not a defined bit");
+    const std::vector<std::string> both = {"tenant_admin", "erasure_admin"};
+    CHECK(!can(acl, "F", "eve", both, P_ERASE | kUndefined),
+          "tenant_admin+erasure_admin: ERASE plus an undefined bit is refused");
+    CHECK(!can(acl, "F", "eve", both, P_CULL | kUndefined),
+          "tenant_admin+erasure_admin: CULL plus an undefined bit is refused");
+    // NB: tenant_admin ALONE does pass a non-destroy request carrying an
+    // undefined bit (its arm tests only for destroy bits), so the check is
+    // wider than kTenantAdminPermissions, which get_effective_permissions
+    // reports. Harmless while no operation checks an undefined bit; recorded
+    // in TESTING_REPORT.md rather than asserted.
+    CHECK(can(acl, "F", "eve", both, P_ERASE), "tenant_admin+erasure_admin: ERASE alone passes");
+    CHECK(can(acl, "F", "root", {"system_admin"}, P_ERASE | kUndefined), "system_admin passes any bit");
+}
+
+// ---------------------------------------------------------------------------
+// Seeded fuzzing of check_permission against an INDEPENDENT oracle.
+//
+// The oracle is written from the documented rules (acl_manager.h /
+// calculate_effective_permissions' header comment), bit by bit rather than
+// mask-at-a-time, so it shares no code shape with the implementation:
+//   system_admin passes everything; destroy-data bits need erasure_admin;
+//   erasure_admin passes kErasureAdminPermissions; tenant_admin passes every
+//   non-destroy bit; otherwise, per bit, the most specific tier (USER > CLAIM >
+//   ROLE > OTHER) that mentions it decides (DENY wins in-tier), else READ by
+//   default; and every strict ancestor must grant READ, and none be deleted.
+// Out-of-range inputs mixed in: masks -1/0/INT_MIN/INT_MAX, required -1/0,
+// principal homoglyphs, case and whitespace variants, NUL bytes, 100k-char
+// names, unknown principal-type numbers, malformed claims ("=x", "k", "k=").
+// FUZZ_ITERATIONS / FUZZ_SEED as everywhere (fuzz_support.h).
+// ---------------------------------------------------------------------------
+namespace acl_fuzz {
+
+struct Case {
+    std::vector<IDatabase::AclEntry> rules;
+};
+
+bool rule_matches_tier(const IDatabase::AclEntry& e, const std::string& user,
+                       const std::vector<std::string>& roles,
+                       const std::map<std::string, std::string>& claims, int& tier) {
+    switch (e.type) {
+        case 0: tier = 0; return e.principal == user;                       // USER
+        case 4: {                                                          // CLAIM
+            tier = 1;
+            const auto eq = e.principal.find('=');
+            if (eq == std::string::npos) return false;
+            auto it = claims.find(e.principal.substr(0, eq));
+            return it != claims.end() && it->second == e.principal.substr(eq + 1);
+        }
+        case 1: tier = 2;                                                  // ROLE
+            return std::find(roles.begin(), roles.end(), e.principal) != roles.end();
+        case 3: tier = 3; return true;                                     // OTHER
+        default: return false;                                             // GROUP, unknown
+    }
+}
+
+bool bit_allowed(const std::vector<IDatabase::AclEntry>& rules, unsigned bit, const std::string& user,
+                 const std::vector<std::string>& roles, const std::map<std::string, std::string>& claims,
+                 bool default_read) {
+    const unsigned mask = 1u << bit;
+    for (int want_tier = 0; want_tier < 4; ++want_tier) {
+        bool any = false, allow = false, deny = false;
+        for (const auto& e : rules) {
+            int tier = -1;
+            if (!rule_matches_tier(e, user, roles, claims, tier) || tier != want_tier) continue;
+            if ((static_cast<unsigned>(e.permissions) & mask) == 0) continue;
+            any = true;
+            (e.effect == 1 ? deny : allow) = true;
+        }
+        if (any) return allow && !deny;
+    }
+    return default_read && mask == static_cast<unsigned>(P_READ);
+}
+
+bool all_bits(const std::vector<IDatabase::AclEntry>& rules, int required, const std::string& user,
+              const std::vector<std::string>& roles, const std::map<std::string, std::string>& claims,
+              bool default_read) {
+    for (unsigned b = 0; b < 32; ++b)
+        if ((static_cast<unsigned>(required) >> b) & 1u)
+            if (!bit_allowed(rules, b, user, roles, claims, default_read)) return false;
+    return true;
+}
+
+bool has(const std::vector<std::string>& v, const char* x) {
+    return std::find(v.begin(), v.end(), std::string(x)) != v.end();
+}
+
+std::string pick(std::mt19937_64& r, const std::vector<std::string>& v) { return v[r() % v.size()]; }
+
+int random_mask(std::mt19937_64& r) {
+    if (r() % 6 == 0) return static_cast<int>(fuzz::adversarial_ints()[r() % fuzz::adversarial_ints().size()]);
+    static const int bits[] = {P_READ, P_WRITE, P_DELETE, P_UNDEL, P_VIEWV, P_RESTORE, P_MANAGE, P_CULL, P_ERASE,
+                               static_cast<int>(Permission::ACL_INHERIT), static_cast<int>(Permission::EXECUTE)};
+    int m = 0;
+    const int n = 1 + static_cast<int>(r() % 3);
+    for (int k = 0; k < n; ++k) m |= bits[r() % (sizeof bits / sizeof bits[0])];
+    return m;
+}
+
+}  // namespace acl_fuzz
+
+void test_fuzz_check_permission_matches_oracle() {
+    using namespace acl_fuzz;
+    std::cout << "test_fuzz_check_permission_matches_oracle\n";
+    const std::string T = "check_permission";
+    auto r = fuzz::rng_for(T);
+    const std::vector<std::string> users = {
+        "alice", "\xd0\xb0lice" /* Cyrillic a */, "alice ", "ALICE", "", std::string("alice\0x", 7),
+        std::string(100000, 'a'), "bob", "../alice", "%61lice"};
+    const std::vector<std::string> roles_pool = {
+        "users", "editors", "system_admin", "tenant_admin", "erasure_admin", "System_Admin", "system_admin ",
+        std::string("tenant_admin\0", 13), "\xd1\x95ystem_admin" /* Cyrillic s */, "", "administrators"};
+    const std::vector<std::string> claim_principals = {"dept=eng", "dept=", "=eng", "dept", "dept=eng=x",
+                                                       "DEPT=eng", "dept=ops"};
+    const int types[] = {0, 1, 2, 3, 4, 4, 0, 1, 3, 7, -1};   // incl. GROUP(2) and unknown numbers
+
+    const int n = fuzz::iterations();
+    for (int i = 0; i < n; ++i) {
+        auto db = std::make_shared<MockDatabase>();
+        // Chain root -> A -> B -> F (F is the resource); random deleted ancestors.
+        db->add_node("root", "", true);
+        db->add_node("A", "root", true);
+        db->add_node("B", "A", true);
+        db->add_node("F", "B", false);
+        const bool del_a = r() % 10 == 0, del_b = r() % 10 == 0;
+        db->tree_["A"].deleted = del_a;
+        db->tree_["B"].deleted = del_b;
+        std::map<std::string, std::vector<IDatabase::AclEntry>> rules;
+        for (const char* node : {"root", "A", "B", "F"}) {
+            const int nr = static_cast<int>(r() % (std::string(node) == "F" ? 6 : 3));
+            for (int k = 0; k < nr; ++k) {
+                IDatabase::AclEntry e;
+                e.resource_uid = node;
+                e.type = types[r() % (sizeof types / sizeof types[0])];
+                e.principal = e.type == 4 ? pick(r, claim_principals)
+                            : e.type == 1 ? pick(r, roles_pool)
+                            : e.type == 3 ? std::string("everyone") : pick(r, users);
+                e.permissions = random_mask(r);
+                e.effect = static_cast<int>(r() % 2);
+                rules[node].push_back(e);
+            }
+        }
+        db->acls_ = rules;
+
+        AclManager acl(db);
+        const bool default_read = r() % 4 != 0;
+        acl.set_default_read(default_read);
+        const std::string user = r() % 3 ? std::string("alice") : pick(r, users);
+        std::vector<std::string> roles;
+        for (int k = 0, nrl = static_cast<int>(r() % 3); k < nrl; ++k) roles.push_back(pick(r, roles_pool));
+        std::map<std::string, std::string> claims;
+        if (r() % 2) claims["dept"] = r() % 2 ? "eng" : "ops";
+        if (r() % 5 == 0) claims[""] = "eng";
+        const int required = (r() % 8 == 0) ? static_cast<int>(fuzz::adversarial_ints()[r() % 3]) : random_mask(r);
+
+        // ---- oracle ----
+        bool want;
+        const bool erasure = has(roles, kErasureAdminRole);
+        if (has(roles, kSystemAdminRole)) want = true;
+        else if ((required & kDestroyDataPermissions) && !erasure) want = false;
+        else if (erasure && (required & ~kErasureAdminPermissions) == 0) want = true;
+        else if (has(roles, kTenantAdminRole) && (required & kDestroyDataPermissions) == 0) want = true;
+        else {
+            want = all_bits(rules["F"], required, user, roles, claims, default_read) && !del_a && !del_b;
+            // Traversal: every strict ancestor grants READ. The walk stops at a
+            // deleted ancestor (already refused above).
+            for (const char* anc : {"B", "A", "root"})
+                if (want && !all_bits(rules[anc], P_READ, user, roles, claims, default_read)) want = false;
+        }
+
+        const auto got = acl.check_permission("F", user, roles, required, "", claims);
+        std::ostringstream desc;
+        desc << "user=" << fuzz::printable(user, 20) << " roles=" << roles.size() << " required=" << required
+             << " default_read=" << default_read << " del=" << del_a << del_b << " rules=";
+        for (const auto& [node, v] : rules)
+            for (const auto& e : v)
+                desc << node << ":" << e.type << "/" << fuzz::printable(e.principal, 12) << "/" << e.permissions
+                     << "/" << e.effect << " ";
+        FUZZ_CHECK(got.success && got.value == want, T, i,
+                   std::string("check_permission=") + (got.value ? "true" : "false") + ", oracle=" +
+                       (want ? "true" : "false"),
+                   desc.str());
+    }
+    CHECK(fuzz::g_fuzz_failures == 0, "check_permission agrees with the documented-rules oracle (see FUZZ FAIL lines)");
+}
+
+// ---------------------------------------------------------------------------
+// KNOWN BUG MODES (run with an argument; registered with PASS_REGULAR_EXPRESSION
+// "[BUG]" so a fix flips them). See TESTING_REPORT.md.
+// ---------------------------------------------------------------------------
+// An ACL row whose `effect` is neither 0 nor 1 (the column has no CHECK) is
+// evaluated as ALLOW. GROUP rows were made to match nobody precisely so that a
+// stray/corrupt row "grants/denies no one rather than everyone"; an unknown
+// effect should fail closed the same way.
+int known_bug_unknown_effect_fails_open() {
+    auto db = std::make_shared<MockDatabase>();
+    db->add_node("F", "", false);
+    AclManager acl(db);
+    acl.set_default_read(false);
+    db->add_acl("F", "mallory", 0 /*USER*/, P_WRITE | P_READ, "", kTestCtx, 2 /* not ALLOW, not DENY */);
+    const bool granted = can(acl, "F", "mallory", {}, P_WRITE);
+    std::cout << (granted ? "  [BUG]  " : "  [ok]   ")
+              << "an ACL row with effect=2 grants nothing (got WRITE=" << granted << ")\n";
+    return granted ? 1 : 0;
+}
+
+// check_permission on a SOFT-DELETED resource skips parent traversal:
+// ancestors_readable() walks with get_file_by_uid(), which hides deleted rows,
+// so the walk finds "no record" at the resource itself and returns reachable
+// without checking a single ancestor. A user DENIED READ on the folder can
+// still be authorized (e.g. UNDELETE / VIEW_VERSIONS) on a deleted file inside
+// it. Suspected rather than certain: callers may enforce traversal another
+// way for deleted items — confirm before fixing.
+int known_bug_deleted_resource_skips_traversal() {
+    auto db = std::make_shared<MockDatabase>();
+    db->add_node("D", "", true);
+    db->add_node("F", "D", false);
+    AclManager acl(db);
+    db->add_acl("D", "alice", 0 /*USER*/, P_READ, "", kTestCtx, 1 /*DENY*/);
+    db->add_acl("F", "alice", 0 /*USER*/, P_READ | P_UNDEL, "", kTestCtx, 0);
+    const bool live = can(acl, "F", "alice", {}, P_UNDEL);
+    db->tree_["F"].deleted = true;
+    const bool deleted = can(acl, "F", "alice", {}, P_UNDEL);
+    std::cout << "  [ok]   live file under a DENY-READ folder is refused: " << !live << "\n";
+    std::cout << (deleted ? "  [BUG]  " : "  [ok]   ")
+              << "a DELETED file under a DENY-READ folder is refused too (got " << deleted << ")\n";
+    return (deleted || live) ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1) {
+        const std::string mode = argv[1];
+        if (mode == "--known-bug-unknown-effect") return known_bug_unknown_effect_fails_open();
+        if (mode == "--known-bug-deleted-traversal") return known_bug_deleted_resource_skips_traversal();
+        std::cerr << "unknown mode " << mode << "\n";
+        return 2;
+    }
     std::cout << "=== AclManager security semantics ===\n";
     test_write_does_not_imply_destructive();
     test_write_does_not_imply_manage_acl();
@@ -666,6 +918,8 @@ int main() {
     test_erasure_admin_effective_set_matches_the_check();
     test_tenant_admin_boundary_is_per_manager();
     test_group_type_matches_nobody();
+    test_no_bypass_but_system_admin_grants_undefined_bits();
+    test_fuzz_check_permission_matches_oracle();
     std::cout << "\nAll " << g_checks << " checks passed.\n";
     return 0;
 }

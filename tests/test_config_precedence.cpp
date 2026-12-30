@@ -33,7 +33,9 @@
 // repository's own .env is never read or written.
 
 #include "fileengine/config_loader.h"
+#include "fuzz_support.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -122,6 +124,43 @@ int main() {
     write_env(dir, "");
     check(load_in(dir).thread_pool_size == 10,
           "with nothing set anywhere, the built-in default stands");
+
+    // --- fuzz: a string value read from .env ----------------------------
+    // Oracle (parse_env_file's documented rules): split at the FIRST '=',
+    // trim " \t\r\n" from both ends, strip one pair of matching quotes. Junk
+    // lines (no '=', comments, NUL bytes, invalid UTF-8, 100k chars) around it
+    // must not disturb it. String keys only: numeric keys are a pinned bug
+    // (known_bug_config_numeric_validation).
+    {
+        unsetenv("FILEENGINE_PG_HOST");
+        auto r = fuzz::rng_for("config_env_string");
+        const int n = std::max(1, fuzz::iterations() / 2);   // each case is a file write + full load
+        int fuzz_fail = 0;
+        for (int i = 0; i < n; ++i) {
+            std::string v = fuzz::mutate(r, r() % 2 ? "db.internal" : "\"quoted host\"");
+            v.erase(std::remove(v.begin(), v.end(), '\n'), v.end());   // a line is a line
+            if (r() % 4 == 0) v = "  " + v + "\t ";
+            std::string want = v;
+            want.erase(0, want.find_first_not_of(" \t\r\n"));
+            want.erase(want.find_last_not_of(" \t\r\n") + 1);
+            if (want.size() >= 2 && ((want.front() == '"' && want.back() == '"') ||
+                                     (want.front() == '\'' && want.back() == '\'')))
+                want = want.substr(1, want.size() - 2);
+            std::string junk = fuzz::adversarial_string(r);
+            junk.erase(std::remove(junk.begin(), junk.end(), '='), junk.end());
+            junk.erase(std::remove(junk.begin(), junk.end(), '\n'), junk.end());
+            write_env(dir, "# comment=FILEENGINE_PG_HOST=nope\n" + junk + "\nFILEENGINE_PG_HOST=" + v + "\n" +
+                               (r() % 2 ? "; FILEENGINE_PG_HOST=also-nope\n" : ""));
+            const std::string got = load_in(dir).db_host;
+            if (!want.empty() && got != want) {
+                ++fuzz_fail;
+                std::cerr << "FUZZ FAIL [config_env_string] seed=" << fuzz::seed() << " iter=" << i
+                          << ": db_host=" << fuzz::printable(got) << " want " << fuzz::printable(want) << "\n";
+            }
+        }
+        check(fuzz_fail == 0, "fuzz: FILEENGINE_PG_HOST from .env follows the documented parse rules (" +
+                                  std::to_string(n) + " cases)");
+    }
 
     fs::remove_all(dir);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " (" << failures << " failure(s))\n";
