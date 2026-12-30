@@ -77,14 +77,14 @@ int main() {
     if (endpoint.empty() || bucket.empty() || access.empty() || secret.empty()) {
         std::cout << "SKIP: no object store configured "
                      "(FILEENGINE_S3_ENDPOINT/_BUCKET/_ACCESS_KEY/_SECRET_KEY)\n";
-        return 0;
+        return 77;  // SKIPPED, not passed (SKIP_RETURN_CODE)
     }
 
     // chmod 000 does not stop root, and this test's whole mechanism is an
     // unreadable file. Better to skip than to pass for the wrong reason.
     if (::geteuid() == 0) {
         std::cout << "SKIP: running as root — an unreadable file is still readable\n";
-        return 0;
+        return 77;  // SKIPPED, not passed (SKIP_RETURN_CODE)
     }
 
     std::cout << "Multipart abort integration test (endpoint " << endpoint << ")\n";
@@ -93,7 +93,7 @@ int main() {
     auto init = s3.initialize();
     if (!init.success) {
         std::cout << "SKIP: object store unreachable: " << init.error << "\n";
-        return 0;
+        return 77;  // SKIPPED, not passed (SKIP_RETURN_CODE)
     }
 
     const auto file = make_big_file();

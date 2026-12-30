@@ -85,7 +85,10 @@ int main() {
     if (!pool.initialize()) {
         std::cout << "  [skip] no database at " << host << ":" << port
                   << " — set FE_TEST_PG_* to point at one\n";
-        return 0;   // Not a failure: this test is about behaviour, not availability.
+        // Not a failure, but not a pass either: ctest shows 77 as SKIPPED
+        // (SKIP_RETURN_CODE). Returning 0 here reported "Passed" for a run
+        // that never touched a pool.
+        return 77;
     }
 
     // Keep the wait short so a regression fails fast rather than stalling a build.
