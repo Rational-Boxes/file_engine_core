@@ -14,12 +14,16 @@
 // Skips (77) without a database, like the other live suites.
 
 #include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <vector>
 #include <iostream>
 #include <string>
 #include <unistd.h>
 
 #include "fileengine/accountability.h"
 #include "fileengine/database.h"
+#include "fileengine/tenant_manager.h"
 
 using namespace fileengine;
 
@@ -112,6 +116,66 @@ static void test_state_is_per_tenant(Database& db, const std::string& a, const s
     check(rb.value.has_value() && rb.value->state == TenantState::Live, "b stays live");
 }
 
+// Decision 1 (2026-12-30): a tenant name is [a-z0-9_]+. The core registers any
+// tenant it is asked about, and it used to sanitise a schema name by DELETING
+// the characters it rejected — so "<a>." and "<a>-drive" read tenant a's rows.
+static void test_tenant_name_rule(Database& db, const std::string& a) {
+    std::cout << "a name outside [a-z0-9_] is never provisioned and never aliases a tenant..." << std::endl;
+    const std::string pid = std::to_string(::getpid());
+    const std::string uid = "tnr-" + pid;
+    check(db.insert_file(uid, "f", "/f", "", FileType::REGULAR_FILE, "alice", 0644, a).success,
+          "seed a file in tenant a");
+    auto own = db.get_file_by_uid(uid, a);
+    check(own.success && own.value.has_value(), "tenant a sees its own file");
+    for (const std::string bad : {a + ".", a + "-drive", "../" + a, a + " ", std::string("x,ou=other") + pid,
+                                  "TS_" + pid + "_A", std::string(a + "\n"), "tn" + pid + "\xc3\xa9"}) {
+        check(!db.create_tenant_schema(bad, AccountabilityContext::system()).success,
+              "create_tenant_schema refuses " + bad);
+        auto st = db.get_tenant_state(bad);
+        check(st.success && !st.value.has_value(), "and registers no public.tenants row for " + bad);
+        auto other = db.get_file_by_uid(uid, bad);
+        check(!(other.success && other.value.has_value()), "'" + bad + "' does not read tenant a's file");
+    }
+    // The tenant manager is where a tenant is provisioned lazily (schema, local
+    // storage directory, object store); a non-name gets no context at all. The
+    // storage directory used the raw name, so "../x" was created OUTSIDE the
+    // storage root.
+    {
+        char tmpl[] = "/tmp/tnr_storage_XXXXXX";
+        const char* made = ::mkdtemp(tmpl);
+        check(made != nullptr, "make a throwaway storage root");
+        if (made) {
+            const std::string root = std::string(made) + "/root";
+            std::filesystem::create_directories(root);
+            TenantConfig cfg{};
+            cfg.storage_base_path = root;
+            cfg.s3_endpoint = "http://127.0.0.1:1";   // unreachable: the object store is optional here
+            cfg.s3_region = "us-east-1";
+            cfg.s3_bucket = "tnr";
+            cfg.s3_path_style = true;
+            auto shared = std::shared_ptr<IDatabase>(&db, [](IDatabase*) {});
+            TenantManager tm(cfg, shared);
+            check(tm.get_tenant_context(a) != nullptr, "a valid tenant gets a context");
+            for (const std::string bad : {"../escaped" + pid, a + ".", "TNR" + pid + "-x"}) {
+                check(tm.get_tenant_context(bad) == nullptr, "no tenant context for " + bad);
+                check(!tm.initialize_tenant(bad), "initialize_tenant refuses " + bad);
+            }
+            check(!std::filesystem::exists(std::string(made) + "/escaped" + pid),
+                  "no storage directory was created outside the storage root");
+            std::filesystem::remove_all(made);
+        }
+    }
+    auto schemas = db.query("SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'tenant_xouother" + pid +
+                                "%' OR nspname LIKE 'tenant_tn" + pid + "%' OR nspname = 'tenant_-invalid-';", "");
+    check(schemas.success && !schemas.value.empty() && schemas.value[0][0] == "0",
+          "no schema was created for any of them");
+    // Only reached with something to remove when a check above failed (e.g.
+    // under a mutant): never leave a provisioned non-name behind.
+    (void)db.execute("DROP SCHEMA IF EXISTS \"tenant_-invalid-\" CASCADE;", "");
+    (void)db.execute("DELETE FROM public.tenants WHERE tenant_id <> regexp_replace(tenant_id, '[^a-z0-9_]', '', 'g') "
+                     "AND (tenant_id LIKE '%" + pid + "%' OR tenant_id LIKE '%" + a + "%');", "");
+}
+
 int main() {
     std::cout << "=== tenant_state_live_tests ===\n";
 
@@ -140,6 +204,7 @@ int main() {
     test_suspension_denies_and_is_reversible(db, a);
     test_setting_a_missing_tenant_is_an_error(db);
     test_state_is_per_tenant(db, a, b);
+    test_tenant_name_rule(db, a);
 
     for (const auto& t : {a, b}) db.cleanup_tenant_data(t, AccountabilityContext::system());
 

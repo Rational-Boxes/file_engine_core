@@ -750,6 +750,19 @@ target_link_libraries(service_credential_tests
 add_test(NAME service_credential_tests COMMAND service_credential_tests)
 set_tests_properties(service_credential_tests PROPERTIES LABELS "unit" TIMEOUT 60)
 
+# The tenant-name rule at the gRPC door, through a real in-process server with
+# the production ServiceAuthInterceptor (decision 1, 2026-12-30). Loopback only.
+add_executable(tenant_name_interceptor_tests tenant_name_interceptor_tests.cpp)
+target_include_directories(tenant_name_interceptor_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/include
+    ${CMAKE_CURRENT_BINARY_DIR}/../core/generated/fileengine
+    ${PROTOBUF_INCLUDE_DIRS}
+    ${GRPCPP_INCLUDE_DIRS})
+target_link_libraries(tenant_name_interceptor_tests
+    fileengine_core proto_lib ${LIBPQ_LIBRARIES} ${GRPCPP_LIBRARIES} ${PROTOBUF_LIBRARIES})
+add_test(NAME tenant_name_interceptor_tests COMMAND tenant_name_interceptor_tests)
+set_tests_properties(tenant_name_interceptor_tests PROPERTIES LABELS "unit" TIMEOUT 60)
+
 # The logger's security-relevant behaviour: a SECURITY entry no configuration
 # can silence, names that never reach the log in clear, and rotation/retention
 # that actually run. No infrastructure — it writes to a scratch directory.

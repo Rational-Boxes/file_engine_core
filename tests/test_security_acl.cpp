@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -872,6 +873,63 @@ void test_unknown_effect_fails_closed() {
     }
 }
 
+// Decision 4 (2026-12-30): an unknown effect is DENY and is LOGGED, with the
+// tenant, resource and row id, once per row. ACL rows are re-read from the
+// database on every check outside a request scope, so an unlimited warning
+// would be one log line per request touching the resource.
+void test_unknown_effect_is_logged_once_per_row() {
+    std::cout << "test_unknown_effect_is_logged_once_per_row\n";
+    auto db = std::make_shared<MockDatabase>();
+    db->add_node("F", "", false);
+    db->add_node("G", "", false);
+    AclManager acl(db);
+    IDatabase::AclEntry bad;
+    bad.resource_uid = "F"; bad.principal = "mallory"; bad.type = 0; bad.permissions = P_WRITE;
+    bad.effect = 2; bad.id = 41;
+    db->acls_["F"].push_back(bad);
+    for (int i = 0; i < 50; ++i) (void)can(acl, "F", "mallory", {}, P_WRITE);
+    CHECK(acl.unknown_effect_warnings() == 1, "50 checks over one bad row log ONE warning, got " +
+                                               std::to_string(acl.unknown_effect_warnings()));
+    CHECK(!can(acl, "F", "mallory", {}, P_WRITE), "the row is still evaluated as DENY after the warning");
+    bad.id = 42; bad.effect = -1;
+    db->acls_["F"].push_back(bad);
+    (void)can(acl, "F", "mallory", {}, P_WRITE);
+    (void)can(acl, "F", "mallory", {}, P_WRITE);
+    CHECK(acl.unknown_effect_warnings() == 2, "a second bad row gets its own single warning");
+    bad.resource_uid = "G"; bad.id = 41;    // same id, another resource: another row
+    db->acls_["G"].push_back(bad);
+    (void)can(acl, "G", "mallory", {}, P_WRITE);
+    CHECK(acl.unknown_effect_warnings() == 3, "rows are keyed by resource as well as id");
+    IDatabase::AclEntry good = bad; good.resource_uid = "F"; good.effect = 1; good.id = 43;
+    db->acls_["F"].push_back(good);
+    good.effect = 0; good.id = 44;
+    db->acls_["F"].push_back(good);
+    (void)can(acl, "F", "mallory", {}, P_WRITE);
+    CHECK(acl.unknown_effect_warnings() == 3, "ALLOW and DENY rows are never logged");
+}
+
+// The limiter's bound: past kMaxRows distinct rows it falls back to one
+// warning per kInterval, so even a table full of bad rows cannot flood.
+void test_unknown_effect_limiter_is_bounded() {
+    std::cout << "test_unknown_effect_limiter_is_bounded\n";
+    UnknownEffectLogLimiter lim;
+    auto t = std::chrono::steady_clock::now();
+    std::size_t emitted = 0;
+    for (std::size_t i = 0; i < UnknownEffectLogLimiter::kMaxRows; ++i)
+        emitted += lim.should_log("row" + std::to_string(i), t) ? 1 : 0;
+    CHECK(emitted == UnknownEffectLogLimiter::kMaxRows, "each of the first kMaxRows rows logs once");
+    CHECK(!lim.should_log("row0", t), "a row already logged is not logged again");
+    std::size_t suppressed = 99;
+    CHECK(lim.should_log("over0", t, &suppressed), "the first row past the bound logs (rate-limited)");
+    CHECK(suppressed == 0, "nothing was suppressed before it");
+    int more = 0;
+    for (int i = 1; i < 1000; ++i) more += lim.should_log("over" + std::to_string(i), t) ? 1 : 0;
+    CHECK(more == 0, "past the bound, no more than one warning per interval");
+    CHECK(lim.should_log("late", t + UnknownEffectLogLimiter::kInterval, &suppressed),
+          "after the interval one more warning is allowed");
+    CHECK(suppressed == 999, "and it reports how many were suppressed, got " + std::to_string(suppressed));
+}
+
 // B6 (fixed): check_permission on a SOFT-DELETED resource used to skip parent
 // traversal, because ancestors_readable walked with get_file_by_uid(), which
 // hides deleted rows. The documented rule (fileengine-acl-defaults: "a DENY
@@ -923,6 +981,8 @@ int main(int argc, char** argv) {
     test_tenant_admin_boundary_is_per_manager();
     test_group_type_matches_nobody();
     test_unknown_effect_fails_closed();
+    test_unknown_effect_is_logged_once_per_row();
+    test_unknown_effect_limiter_is_bounded();
     test_deleted_resource_keeps_traversal();
     test_no_bypass_but_system_admin_grants_undefined_bits();
     test_fuzz_check_permission_matches_oracle();

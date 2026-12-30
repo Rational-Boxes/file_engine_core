@@ -15,6 +15,7 @@
 
 #include "fileengine/acl_manager.h"
 #include "fileengine/IDatabase.h"
+#include "fileengine/server_logger.h"
 #include <algorithm>
 #include <map>
 #include <optional>
@@ -275,14 +276,7 @@ Result<std::vector<ACLRule>> AclManager::get_acls_for_resource(const std::string
 
     std::vector<ACLRule> acls;
     for (const auto& db_acl : acl_result.value) {
-        ACLRule rule;
-        rule.resource_uid = resource_uid;
-        rule.principal = db_acl.principal;
-        rule.type = static_cast<PrincipalType>(db_acl.type);
-        rule.permissions = db_acl.permissions;
-        rule.effect = static_cast<AclEffect>(db_acl.effect);
-
-        acls.push_back(rule);
+        acls.push_back(rule_from_row(db_acl, resource_uid, tenant));
     }
 
     put_cached_acls(cache_key, acls);
@@ -516,17 +510,61 @@ Result<std::vector<ACLRule>> AclManager::get_user_acls(const std::string& resour
 
     // Transform the database format to internal ACLRule format
     for (const auto& db_acl : user_acl_result.value) {
-        ACLRule rule;
-        rule.resource_uid = resource_uid;
-        rule.principal = db_acl.principal;
-        rule.type = static_cast<PrincipalType>(db_acl.type);
-        rule.permissions = db_acl.permissions;
-        rule.effect = static_cast<AclEffect>(db_acl.effect);
-
-        user_acls.push_back(rule);
+        user_acls.push_back(rule_from_row(db_acl, resource_uid, tenant));
     }
 
     return Result<std::vector<ACLRule>>::ok(user_acls);
+}
+
+bool UnknownEffectLogLimiter::should_log(const std::string& key,
+                                         std::chrono::steady_clock::time_point now,
+                                         std::size_t* suppressed) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (seen_.count(key)) return false;                // once per row
+    if (seen_.size() < kMaxRows) {
+        seen_.insert(key);
+        if (suppressed) *suppressed = 0;
+        return true;
+    }
+    // The bounded set is full: rate-limit warnings for rows not yet seen.
+    if (overflow_logged_ && now - last_overflow_log_ < kInterval) {
+        ++suppressed_;
+        return false;
+    }
+    overflow_logged_ = true;
+    last_overflow_log_ = now;
+    if (suppressed) *suppressed = suppressed_;
+    suppressed_ = 0;
+    return true;
+}
+
+ACLRule AclManager::rule_from_row(const IDatabase::AclEntry& row, const std::string& resource_uid,
+                                  const std::string& tenant) {
+    ACLRule rule;
+    rule.resource_uid = resource_uid;
+    rule.principal = row.principal;
+    rule.type = static_cast<PrincipalType>(row.type);
+    rule.permissions = row.permissions;
+    rule.effect = static_cast<AclEffect>(row.effect);
+    if (row.effect != static_cast<int>(AclEffect::ALLOW) && row.effect != static_cast<int>(AclEffect::DENY)) {
+        // Evaluated as DENY (calculate_effective_permissions). Logged so the
+        // operator can find and fix the row; the principal is not logged
+        // (resource uid + row id identify it).
+        std::size_t suppressed = 0;
+        const std::string key = tenant + "\x1f" + resource_uid + "\x1f" + std::to_string(row.id);
+        if (unknown_effect_limiter_.should_log(key, std::chrono::steady_clock::now(), &suppressed)) {
+            ++unknown_effect_warnings_;
+            SERVER_LOG_WARN("AclManager",
+                            "ACL row with unknown effect " + std::to_string(row.effect) +
+                            " evaluated as DENY: tenant='" + (tenant.empty() ? std::string("default") : tenant) +
+                            "' resource_uid='" + resource_uid + "' acl_id=" + std::to_string(row.id) +
+                            (suppressed ? " (" + std::to_string(suppressed) +
+                                              " further unknown-effect warnings suppressed)"
+                                        : std::string()) +
+                            "; fix with UPDATE <schema>.acls SET effect=1 WHERE id=" + std::to_string(row.id));
+        }
+    }
+    return rule;
 }
 
 int AclManager::calculate_effective_permissions(const std::vector<ACLRule>& rules,

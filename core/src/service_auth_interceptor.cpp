@@ -16,6 +16,10 @@
 #include "fileengine/service_auth_interceptor.h"
 
 #include "fileengine/server_logger.h"
+#include "fileengine/tenant_name.h"
+
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/message.h>
 
 // ServerRpcInfo::server_context() returns a forward-declared type; the full
 // definition is needed to call peer() on it.
@@ -42,6 +46,43 @@ const grpc::Status& CallerContext::verdict() { return t_verdict; }
 void CallerContext::set_verdict(const grpc::Status& status) { t_verdict = status; }
 
 grpc::Status service_auth_guard() { return CallerContext::verdict(); }
+
+namespace {
+// Checks (and lower-cases in place) one string field named "tenant" of `m`.
+bool check_tenant_field(google::protobuf::Message& m, const std::string& where, std::string& error) {
+    const auto* d = m.GetDescriptor();
+    const auto* f = d->FindFieldByName("tenant");
+    if (f == nullptr || f->is_repeated() || f->cpp_type() != google::protobuf::FieldDescriptor::CPPTYPE_STRING)
+        return true;
+    const auto* r = m.GetReflection();
+    const std::string raw = r->GetString(m, f);
+    if (raw.empty()) return true;
+    const std::string named = normalize_tenant_name(raw);
+    if (named.empty()) {
+        error = where + " is not a tenant name (expected [a-z0-9_])";
+        return false;
+    }
+    if (named != raw) r->SetString(&m, f, named);
+    return true;
+}
+}  // namespace
+
+grpc::Status check_request_tenants(google::protobuf::Message& request) {
+    std::string error;
+    if (!check_tenant_field(request, "tenant", error))
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, error);
+    const auto* d = request.GetDescriptor();
+    const auto* r = request.GetReflection();
+    for (int i = 0; i < d->field_count(); ++i) {
+        const auto* f = d->field(i);
+        if (f->is_repeated() || f->cpp_type() != google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) continue;
+        if (f->message_type()->name() != "AuthenticationContext") continue;
+        if (!r->HasField(request, f)) continue;
+        if (!check_tenant_field(*r->MutableMessage(&request, f), f->name() + ".tenant", error))
+            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, error);
+    }
+    return grpc::Status::OK;
+}
 
 // ── Cache ───────────────────────────────────────────────────────────────────
 
@@ -252,6 +293,27 @@ void ServiceAuthInterceptor::Intercept(grpc::experimental::InterceptorBatchMetho
         // Record the verdict for the handler to return. Deliberately NOT
         // Hijack(): see CallerContext::verdict.
         CallerContext::set_verdict(status);
+    }
+    // The tenant-name rule, for the request of a FileService call. Unary and
+    // server-streaming requests arrive in the same batch as the metadata, so
+    // the verdict is in place before the handler's guard reads it; a refusal
+    // already reached above is never overwritten. (StreamFileUpload reads its
+    // messages inside the handler and checks its first message itself.) The
+    // received object is the generated request type, which derives singly from
+    // protobuf::Message; the method prefix keeps any non-protobuf service out.
+    if (methods->QueryInterceptionHookPoint(
+            grpc::experimental::InterceptionHookPoints::POST_RECV_MESSAGE) &&
+        CallerContext::verdict().ok()) {
+        const std::string method = (info_ && info_->method()) ? info_->method() : "";
+        void* raw = methods->GetRecvMessage();
+        if (raw != nullptr && method.rfind("/fileengine_rpc.FileService/", 0) == 0) {
+            const grpc::Status tenant_status =
+                check_request_tenants(*static_cast<google::protobuf::Message*>(raw));
+            if (!tenant_status.ok()) {
+                SERVER_LOG_WARN("ServiceAuth", "refused " + method + ": " + tenant_status.error_message());
+                CallerContext::set_verdict(tenant_status);
+            }
+        }
     }
     methods->Proceed();
 }

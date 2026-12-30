@@ -323,6 +323,7 @@ public:
         int type;
         int permissions;
         int effect = 0; // 0 = ALLOW, 1 = DENY (matches AclEffect)
+        long long id = 0; // acls.id; 0 when the row did not come from the table (mocks)
     };
 
     // A pending ACL grant tied to a not-yet-created resource. Used by

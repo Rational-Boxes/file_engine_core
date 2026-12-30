@@ -30,6 +30,7 @@
 //
 // Skips (77) when no Postgres is reachable, like the other live suites.
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -118,6 +119,9 @@ static bool make_fixture(Fixture& f, bool encrypt, bool compress, const std::str
         "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
     f.tenant = "rng_" + std::to_string(::getpid()) + "_" + suffix;
+    // A tenant name is [a-z0-9_] (the core refuses anything else); the fixture
+    // labels use '-'.
+    std::replace(f.tenant.begin(), f.tenant.end(), '-', '_');
     f.db = std::make_shared<Database>(cfg.db_host, cfg.db_port, cfg.db_name,
                                       cfg.db_user, cfg.db_password, /*pool_size=*/8);
     if (!f.db->connect()) return false;
