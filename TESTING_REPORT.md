@@ -286,3 +286,26 @@ The shell suites (`test_permissions.sh` and others) still need a running core an
   a `TenantManager` context, which a non-name cannot obtain, but the classes themselves do not refuse one
   (defence in depth; `multipart_abort_integration` still calls `S3Storage` directly with `itest-multipart-<pid>`).
 - Restored (undeleted) folders still do not re-inherit root rules (separate known follow-up, not this branch).
+
+## Found in the dev-stack integration run (2026-12-30)
+
+- **The tenant-name interceptor refused the global accountability chain key.**
+  audit_service asks `ListAccountabilityRecords` for tenant `*global*` (the
+  tenant-lifecycle chain). The new interceptor refused it with INVALID_ARGUMENT,
+  so the audit writer held entry 1784055952915-0 pending and the accountability
+  poller failed every pass. Fixed in b5015ba: `*global*` is exempt in that one
+  request's top-level `tenant` only. It is still refused as an auth-context
+  tenant and on every other RPC. Covered by `tenant_name_interceptor_tests`
+  (29 checks) and mutant **M44** (killed).
+- **Observed, not fixed: SIGTERM took 94 s.** `grpc::Server::Shutdown` waited
+  for about 49 handler threads queued on one mutex in `CacheManager::is_cached`
+  while a background thread made S3 calls (`S3Storage::delete_file` ->
+  `HeadObject`). The process drained and exited; it was not deadlocked. A held
+  cache lock across network I/O is the likely cause. Not reproduced in a test.
+- **Expected noise:** the 3 legacy hyphenated dev tenants (for example
+  `fileenginetest-drive`) resolve to `tenant_-invalid-`, so background sweeps
+  log `relation "tenant_-invalid-.files" does not exist` on each pass.
+  Production has no such tenants.
+- The full `ctest -LE stress` re-run after b5015ba was stopped by the host for
+  low memory before it finished, so it has **no result**. The targeted tests
+  and M44 passed.
