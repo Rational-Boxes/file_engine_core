@@ -10,7 +10,7 @@ ctest --output-on-failure                 # everything (serially; do NOT use cte
 ctest -L unit                             # no infrastructure
 ctest -L fuzz                             # the seeded fuzz suite only
 ctest -L regression                       # B1-B4 regressions (formerly the known_bug pins; none are left)
-python3 tests/mutation/run_mutations.py   # curated mutation harness (all 33 cases)
+python3 tests/mutation/run_mutations.py   # curated mutation harness (all 43 cases)
 python3 tests/mutation/run_mutations.py M05 M13   # selected cases
 FUZZ_ITERATIONS=2000 FUZZ_SEED=7 ./build/tests/fuzz_parsers_tests
 ```
@@ -162,6 +162,67 @@ afterwards. With an existing `effect=2` row present, the migration succeeds and 
 Running it a second time is a no-op. A new `effect=3` insert is refused and `effect=1` is accepted. The live suites'
 own tenant schemas also showed the constraint after `create_tenant_schema`.
 
+### Resolved by decision (2026-12-30)
+
+Commit `04d9259` on `fix/hardening-findings`.
+
+**Decision 4: an unknown ACL effect is DENY, and it is logged.** The evaluation was already DENY (B5). Now
+`AclManager::rule_from_row` (`core/src/acl_manager.cpp`, used by both ACL reads) emits
+`SERVER_LOG_WARN("AclManager", "ACL row with unknown effect N evaluated as DENY: tenant='t' resource_uid='u' acl_id=K ...")`.
+The principal is not logged; the resource uid and row id identify the row. `IDatabase::AclEntry` now carries `id`
+(`acls.id`, selected by `get_acls_for_resource` and `get_user_acls`). The log cannot flood: ACL rows are re-read on
+every check outside a request-scoped cache, so `UnknownEffectLogLimiter` (`acl_manager.h`) logs each
+(tenant, resource, row id) once. The set of reported rows is bounded at 4096; past that, at most one warning per 60 s,
+carrying the count suppressed since the last one. The core had no rate-limit pattern to reuse, so this is new.
+Tests: `test_unknown_effect_is_logged_once_per_row` (50 checks over one bad row give 1 warning; a second row, or the
+same id on another resource, gets its own; ALLOW/DENY rows never log) and `test_unknown_effect_limiter_is_bounded`
+(test_security_acl, 118 checks). Mutants M34 (warn on every read), M35 (no rate limit past the bound), M36 (no warning).
+
+**Decision 1: one tenant-name rule, applied in the core too.** A tenant name taken from a request is valid only if,
+lower-cased, it fully matches `[a-z0-9_]+` (new `core/include/fileengine/tenant_name.h`: `is_valid_tenant_name`,
+`normalize_tenant_name`). What the core did with a tenant string before this, found by reading every path a request's
+tenant reaches:
+
+| where | before | now |
+|---|---|---|
+| gRPC `AuthenticationContext.tenant` (every RPC) and top-level `tenant` fields (`TenantStateRequest`, `StorageUsageRequest`, `TenantStorageRequest`, `TriggerSyncRequest`) | taken verbatim (`get_tenant_from_auth_context`); no check anywhere | `ServiceAuthInterceptor` checks every `/fileengine_rpc.FileService/` request at `POST_RECV_MESSAGE` by protobuf reflection (`check_request_tenants`, `core/src/service_auth_interceptor.cpp`). A case variant is lower-cased in place, so the handler, the permission check and the audit all see the stored form. Anything else gets `INVALID_ARGUMENT` ("auth.tenant is not a tenant name"), delivered through the existing verdict that every handler returns first, and never overwriting an earlier auth refusal. `StreamFileUpload` reads its messages inside the handler, so it checks its first message itself. `get_tenant_from_auth_context` applies the same normalisation as a second line. Empty is unchanged (default tenant / "all tenants"). |
+| schema name (`Database::get_schema_prefix`, used by every tenant query) | `validate_schema_name("tenant_" + t)` **deleted** the bytes it rejected, so `acme.`, `ac-me`, `../acme` and `a.c.m.e` all addressed tenant **acme's** schema while being a different tenant to the registry and the tenant-state gate (aliasing, and a way past a suspension of `acme` for a trusted caller that sends such a name). Mixed case gave a separate quoted schema (`tenant_ACME`) | a non-name maps to `tenant_-invalid-`, which no valid tenant can produce and nothing creates: quoted it does not exist, unquoted it is a syntax error. The query fails and never reaches another tenant's rows |
+| auto-registration (`Database::create_tenant_schema`, reached lazily from `TenantManager`; see admin_master_control-build memory: "the core registers any tenant it is asked about") | any string became a schema plus a `public.tenants` row in state `live` (prod has pre-rule rows such as `filenginetest-drive`) | refused with `invalid tenant name: expected [a-z0-9_]` and a WARN; no schema, no registry row |
+| local storage directory (`Storage::create_tenant_directory`, `get_storage_path`: `base + "/" + tenant`) and S3 key prefix (`tenant + "/" + key`) | raw name: `../x` created a directory **outside** the storage root and an object key outside the tenant's prefix | not changed in `Storage`/`S3Storage` themselves; `TenantManager::get_tenant_context` now returns `nullptr` for a non-name (and `initialize_tenant` returns false), so no storage or object store is built for one. Every content path takes its storage from that context. Listed under Still open as a defence-in-depth gap |
+| all-tenant sweeps (`list_pending_erasures`, object-store sync, `/v1/status`) | iterate `public.tenants` | unchanged; a pre-rule row now gets no context and is skipped (`continue`, as for any unreachable tenant) |
+
+Tests:
+- `tenant_name_interceptor_tests` (new, `unit`): a real in-process gRPC server on loopback with the production
+  `ServiceAuthInterceptor` (migration mode, no DB) in front of a stub `FileService`. Unary, top-level-field and
+  server-streaming requests with `x,ou=other`, `acme-drive`, `../acme`, `acme.`, `a b`, `a\0b` get INVALID_ARGUMENT;
+  `ACME` arrives at the handler as `acme`; the call after a refusal on a reused worker thread is served normally.
+  24 checks. This is the only test of the hook ordering, and it passes.
+- `fuzz_parsers_tests` target `tenant_name`: random bytes 0..255, mutations of DN/traversal seeds, the 100k/NUL/UTF-8
+  adversarial strings; an independent oracle predicts `normalize_tenant_name`, `is_valid_tenant_name` and the verdict and
+  in-place lower-casing of `check_request_tenants` on `MakeDirectoryRequest` and `TenantStateRequest`.
+- `tenant_state_live_tests` `test_tenant_name_rule` (dev Postgres): for `<a>.`, `<a>-drive`, `../<a>`, `<a> `,
+  `x,ou=other<pid>`, `TS_<pid>_A`, `<a>\n` and a UTF-8 name, `create_tenant_schema` refuses, no registry row exists, and
+  `get_file_by_uid` for a file seeded in tenant `<a>` does NOT find it (it did before: the sanitiser aliased the
+  schema). A `TenantManager` over a throwaway storage root gives no context for `../escaped<pid>`, `<a>.`, `TNR<pid>-x`
+  and creates no directory outside the root. 94 checks. The test removes any schema/registry row a mutant creates.
+- `storage_range_live_tests` named its fixture tenants `rng_<pid>_v2-compressed` etc. The rule refuses those (4 fixtures
+  failed), so the fixture now uses `_`. This is exactly the behaviour change in the deploy note below.
+
+Mutants M37 (`-`/`.` accepted), M38 (auth tenant unchecked), M39 (no lower-casing), M40 (interceptor refusal dropped),
+M41 (schema aliasing back), M42 (auto-registration back), M43 (tenant manager builds a context for a non-name).
+Result over the whole harness: **43/43 killed, 0 survived**.
+
+After (serial `ctest`, .env sourced for the S3 suites, dev Postgres/MinIO/Redis up, core stopped): 45 registered,
+**42 passed, 0 failed, 3 skipped** (`thread_lifecycle_stress`, `load_stress` need the stack;
+`service_bootstrap_live_tests` refuses the shared DB, as before). Fuzz clean at the default and at
+`FUZZ_ITERATIONS=1000` with `FUZZ_SEED=7` and `424242` (`fuzz_parsers_tests`, `test_security_acl`,
+`test_cli_directory_rules`, `test_config_precedence`). No `tenant_-invalid-` schema and no test registry row with a
+non-name were left in the dev DB after the harness run.
+
+Not covered by a test: the `StreamFileUpload` first-message check (it needs the full `GRPCFileService`; the
+interceptor test's stub has no upload handler). The refusal WARN in the interceptor is not rate-limited. The gRPC port
+is trusted-access (loopback / container network), so only a misbehaving door could produce volume.
+
 ### Test results after (serial `ctest`, dev Postgres :5434 + MinIO :9000 + Redis :6379 up, core/services stopped)
 
 44 registered: **41 passed, 0 failed, 3 skipped.** Every live suite now passes:
@@ -193,15 +254,25 @@ The shell suites (`test_permissions.sh` and others) still need a running core an
 - Schema: on first start each tenant's `acls` table gets `acls_effect_valid` (NOT VALID). The brief ALTER TABLE lock
   is taken once per tenant. To find pre-existing stray rows (the evaluator now treats them as DENY):
   `SELECT * FROM <schema>.acls WHERE effect NOT IN (0,1)`.
+- **Tenant names (decision 1).** The core now answers `INVALID_ARGUMENT` for any request whose tenant (auth context
+  or a `tenant` field) is not `[a-z0-9_]` once lower-cased. It no longer provisions such a tenant, and serves it
+  nothing. Before deploying, list the registry rows this affects:
+  `SELECT tenant_id FROM public.tenants WHERE tenant_id !~ '^[a-z0-9_]+$';` (prod is known to have pre-rule rows such
+  as `filenginetest-drive`; their schemas, e.g. `tenant_filenginetestdrive`, stop being reached by anything, including
+  the object-store sync and the erasure sweep). Also check for mixed-case rows
+  (`WHERE tenant_id <> lower(tenant_id)`): such a tenant's data sits in a quoted mixed-case schema the core will no
+  longer address. Deploy the doors' rule (http_bridge, webdav_bridge) together with this, so a client sees the door's
+  400 rather than a core INVALID_ARGUMENT. Production was not read.
+- **Logs.** A new WARN `ACL row with unknown effect ...` appears once per stray `acls` row (see the query above for
+  `effect NOT IN (0,1)`), and `refused ... is not a tenant name` / `refused a tenant that is not a tenant name` when a
+  non-name is sent.
 - Behaviour: a user denied READ on a folder can no longer undelete, or list the versions of, a trashed file inside
   it (B6). Admin bypasses are unchanged.
 
 ### Decisions needed
 
-- None blocking. One choice was made rather than asked: an unknown effect is a **DENY in its tier** rather than an
-  ignored row. Both options fail closed for the row's own grant. DENY also stops the read-by-default fall-through and
-  a less specific ALLOW, which is the stricter reading of "fail closed". The GROUP precedent ignores rows, so
-  "ignore" would also be defensible. Flipping this is a one-line change (M27 pins the current choice).
+- None open. The unknown-effect choice (DENY in its tier) was confirmed by decision 4 on 2026-12-30, which also asked
+  for it to be logged; see below.
 
 ### Still open
 
@@ -211,4 +282,7 @@ The shell suites (`test_permissions.sh` and others) still need a running core an
 - `json_quote` emits one U+FFFD per byte of a TRUNCATED multi-byte sequence (for example a lone `E2 82` at the end).
   Python's maximal-subpart rule emits one. This is a cross-repo hash detail that predates B3 and is unreachable from
   Postgres UTF8 columns.
+- `Storage` / `S3Storage` still build paths and keys from the raw tenant string. Every caller now gets its storage from
+  a `TenantManager` context, which a non-name cannot obtain, but the classes themselves do not refuse one
+  (defence in depth; `multipart_abort_integration` still calls `S3Storage` directly with `itest-multipart-<pid>`).
 - Restored (undeleted) folders still do not re-inherit root rules (separate known follow-up, not this branch).
