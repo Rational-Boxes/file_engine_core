@@ -440,6 +440,8 @@ private:
     std::string validate_schema_name(const std::string& schema_name) const;
     std::string get_hostname() const;
     std::string get_schema_prefix(const std::string& tenant) const;
+    // get_schema_prefix's answer for a tenant outside the tenant-name rule.
+    static const char* const kInvalidTenantSchema;
     Result<PGresult*> execute_query_with_params(PGconn* conn, const std::string& sql_template,
                                                 const std::vector<std::string>& params) const;
 };

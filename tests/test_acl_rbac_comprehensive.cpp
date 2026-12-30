@@ -125,7 +125,14 @@ public:
     Result<std::optional<FileInfo>> get_file_by_name_and_parent_include_deleted(const std::string&, const std::string&, const std::string&) override { return Result<std::optional<FileInfo>>::ok(std::nullopt); }
     Result<int64_t> get_file_size(const std::string&, const std::string&) override { return Result<int64_t>::ok(0); }
     Result<int64_t> get_directory_size(const std::string&, const std::string&) override { return Result<int64_t>::ok(0); }
-    Result<std::optional<FileInfo>> get_file_by_uid_include_deleted(const std::string&, const std::string&) override { return Result<std::optional<FileInfo>>::ok(std::nullopt); }
+    // A superset of get_file_by_uid (it also sees soft-deleted rows), as in the
+    // real Database. AclManager's traversal walks with this lookup, so a mock
+    // that returned nothing here would silently switch traversal off.
+    Result<std::optional<FileInfo>> get_file_by_uid_include_deleted(const std::string& uid, const std::string& tenant) override {
+        auto it = files_.find(tenant + "::" + uid);
+        if (it == files_.end()) return Result<std::optional<FileInfo>>::ok(std::nullopt);
+        return Result<std::optional<FileInfo>>::ok(it->second);
+    }
     Result<void> update_file_parent(const std::string&, const std::string&, const std::string&) override { return Result<void>::ok(); }
     Result<std::string> path_to_uid(const std::string&, const std::string&) override { return Result<std::string>::ok(""); }
     Result<std::vector<std::string>> uid_to_path(const std::string&, const std::string&) override { return Result<std::vector<std::string>>::ok({}); }

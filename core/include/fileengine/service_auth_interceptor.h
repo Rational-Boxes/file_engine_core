@@ -49,7 +49,17 @@
 #include <string>
 #include <unordered_map>
 
+namespace google { namespace protobuf { class Message; } }
+
 namespace fileengine {
+
+// The tenant-name rule (tenant_name.h) applied to a received request, before
+// its handler runs: the `tenant` of its AuthenticationContext and any top-level
+// `tenant` field. A case variant is lower-cased IN PLACE, so every reader of the
+// request (get_tenant_from_auth_context, the permission check, the audit) sees
+// the stored form; anything else is INVALID_ARGUMENT naming the field. Empty
+// stays empty (the documented "default tenant" / "all tenants" meaning).
+grpc::Status check_request_tenants(google::protobuf::Message& request);
 
 // The resolved caller for the RPC running on this thread.
 //

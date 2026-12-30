@@ -16,6 +16,7 @@
 #ifndef FILEENGINE_GRPC_SERVICE_H
 #define FILEENGINE_GRPC_SERVICE_H
 
+#include "fileengine/tenant_name.h"
 #include <grpcpp/grpcpp.h>
 #include <atomic>
 #include <cstdint>
@@ -321,7 +322,14 @@ private:
     // Helper function to extract tenant from auth context
     inline std::string get_tenant_from_auth_context(const fileengine_rpc::AuthenticationContext& auth_ctx) {
         t_audit_source_ = auth_ctx.source_addr();  // remember for this request's audit
-        return auth_ctx.tenant().empty() ? "default" : auth_ctx.tenant();
+        if (auth_ctx.tenant().empty()) return "default";
+        // The interceptor already refused a non-name and lower-cased a case
+        // variant in place; this is the same rule again for any path that did
+        // not come through it. A non-name is returned as sent so that the
+        // tenant manager and the database layer refuse it (they never alias
+        // it to another tenant or register it).
+        const std::string named = normalize_tenant_name(auth_ctx.tenant());
+        return named.empty() ? auth_ctx.tenant() : named;
     }
 
     // Helper function to extract user from auth context

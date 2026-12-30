@@ -30,11 +30,14 @@
 #include "fileengine/compression_policy.h"
 #include "fileengine/crypto_utils.h"
 #include "fileengine/filesystem.h"
+#include "fileengine/service_auth_interceptor.h"
 #include "fileengine/service_credential.h"
+#include "fileengine/tenant_name.h"
 #include "fileengine/storage_format_v2.h"
 #include "fileengine/version_id.h"
 
 #include "json.hpp"
+#include "fileservice.pb.h"
 
 #include <algorithm>
 #include <cctype>
@@ -523,6 +526,69 @@ void fuzz_hex_base64() {
 
 }  // namespace
 
+// ── 10. the tenant-name rule (decision 1, 2026-12-30) ───────────────────────
+// Oracle: ASCII-lower-case the input; it is a tenant name iff the result is
+// non-empty and only [a-z0-9_]. check_request_tenants applies that to the
+// auth context's tenant and to a top-level `tenant` field, lower-casing a case
+// variant in place and refusing anything else; empty stays empty.
+std::string tenant_oracle(const std::string& in) {
+    std::string l = in;
+    for (char& c : l) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+    if (l.empty()) return "";
+    for (char c : l) if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return "";
+    return l;
+}
+
+void fuzz_tenant_names() {
+    const std::string T = "tenant_name";
+    auto r = fuzz::rng_for(T);
+    const std::vector<std::string> seeds = {"acme", "ACME", "acme_2", "acme-drive", "x,ou=other", "../acme",
+                                            "acme.", "default", "a b", std::string("a\0b", 3), "caf\xc3\xa9"};
+    const int n = fuzz::iterations();
+    for (int i = 0; i < n; ++i) {
+        std::string in;
+        switch (r() % 4) {
+            case 0: in = fuzz::mutate(r, seeds[r() % seeds.size()]); break;
+            case 1: in = fuzz::random_bytes(r, r() % 12); break;                       // every byte 0..255
+            case 2: in = fuzz::random_from(r, "abcxyzABCXYZ019_", 1 + r() % 10); break; // valid-ish
+            default: in = fuzz::adversarial_string(r); break;                          // 100k, NUL, UTF-8...
+        }
+        const std::string want = tenant_oracle(in);
+        FUZZ_CHECK(normalize_tenant_name(in) == want, T, i, "normalize_tenant_name disagrees with the oracle", in);
+        FUZZ_CHECK(is_valid_tenant_name(in) == (!in.empty() && want == in), T, i,
+                   "is_valid_tenant_name accepts a non-stored form", in);
+
+        fileengine_rpc::MakeDirectoryRequest md;
+        md.mutable_auth()->set_tenant(in);
+        md.mutable_auth()->set_user("alice");
+        const grpc::Status st = check_request_tenants(md);
+        if (in.empty() || !want.empty()) {
+            FUZZ_CHECK(st.ok(), T, i, "a valid (or empty) auth tenant was refused", in);
+            FUZZ_CHECK(md.auth().tenant() == want, T, i, "the auth tenant was not stored lower-cased", in);
+        } else {
+            FUZZ_CHECK(st.error_code() == grpc::StatusCode::INVALID_ARGUMENT, T, i,
+                       "a non-name auth tenant was not refused", in);
+        }
+        FUZZ_CHECK(md.auth().user() == "alice", T, i, "the check touched another field", in);
+
+        // A top-level tenant field as well as the auth one (TenantStateRequest).
+        fileengine_rpc::TenantStateRequest ts;
+        ts.set_tenant(in);
+        ts.mutable_auth()->set_tenant("acme");
+        const grpc::Status st2 = check_request_tenants(ts);
+        FUZZ_CHECK(st2.ok() == (in.empty() || !want.empty()), T, i, "top-level tenant field verdict is wrong", in);
+        if (st2.ok()) FUZZ_CHECK(ts.tenant() == want, T, i, "top-level tenant not lower-cased", in);
+    }
+    // Fixed cases the property must include.
+    fileengine_rpc::TenantStateRequest ok;
+    ok.set_tenant("ACME");
+    ok.mutable_auth()->set_tenant("x,ou=other");
+    FUZZ_CHECK(check_request_tenants(ok).error_code() == grpc::StatusCode::INVALID_ARGUMENT, T, -1,
+               "a bad auth tenant behind a good top-level one was accepted", "x,ou=other");
+    fileengine_rpc::GetFileRequest none;   // no auth set at all: nothing to check
+    FUZZ_CHECK(check_request_tenants(none).ok(), T, -1, "a request without an auth context was refused", "");
+}
+
 int main() {
     std::cout << "fuzz_parsers_tests (FUZZ_SEED=" << fuzz::seed() << ", FUZZ_ITERATIONS="
               << fuzz::iterations() << ")\n";
@@ -535,5 +601,6 @@ int main() {
     fuzz_version_ids();
     fuzz_compression_policy();
     fuzz_hex_base64();
+    fuzz_tenant_names();
     return fuzz::report("fuzz_parsers_tests");
 }

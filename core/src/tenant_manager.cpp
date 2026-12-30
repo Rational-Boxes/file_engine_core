@@ -17,6 +17,8 @@
 #include "fileengine/database.h"
 #include "fileengine/storage.h"
 #include "fileengine/s3_storage.h"
+#include "fileengine/server_logger.h"
+#include "fileengine/tenant_name.h"
 
 namespace fileengine {
 
@@ -34,6 +36,14 @@ TenantContext* TenantManager::get_tenant_context(const std::string& tenant_id) {
     std::string actual_tenant_id = tenant_id;
     if (actual_tenant_id.empty()) {
         actual_tenant_id = "default";  // Use "default" tenant when no tenant is specified
+    }
+    // The tenant-name rule: anything but [a-z0-9_] has no context, so it is
+    // neither provisioned (schema, storage directory, public.tenants row) nor
+    // served. Callers already treat nullptr as "tenant unavailable".
+    if (!is_valid_tenant_name(actual_tenant_id)) {
+        SERVER_LOG_WARN("TenantManager", "refused a tenant that is not a tenant name ([a-z0-9_]), length " +
+                                             std::to_string(actual_tenant_id.size()));
+        return nullptr;
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -60,6 +70,8 @@ bool TenantManager::initialize_tenant(const std::string& tenant_id,
     if (actual_tenant_id.empty()) {
         actual_tenant_id = "default";  // Use "default" tenant when no tenant is specified
     }
+
+    if (!is_valid_tenant_name(actual_tenant_id)) return false;  // the tenant-name rule
 
     // Always use the shared database instance - never create new connections outside of the pooling system
     if (shared_database_ == nullptr) {

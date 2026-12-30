@@ -2164,6 +2164,9 @@ grpc::Status GRPCFileService::StreamFileUpload(grpc::ServerContext* context,
         SERVER_LOG_ERROR("GRPCService", "StreamFileUpload failed: No file data received");
         return grpc::Status::OK;
     }
+    // The interceptor checks requests that arrive with the call; this one's
+    // messages are read here, so the tenant-name rule is applied here.
+    if (auto bad = check_request_tenants(first); !bad.ok()) return bad;
     const std::string file_uid = first.uid();
     const fileengine_rpc::AuthenticationContext auth_context = first.auth();
     if (file_uid.empty()) {

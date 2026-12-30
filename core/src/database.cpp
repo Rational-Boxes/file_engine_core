@@ -14,6 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "fileengine/database.h"
+#include "fileengine/tenant_name.h"
 #include "fileengine/utils.h"
 #include "fileengine/server_logger.h"
 #include "fileengine/connection_pool_manager.h"
@@ -4502,6 +4503,16 @@ Result<void> Database::create_tenant_schema(const std::string& tenant,
 
     PGconn* pg_conn = conn->get_connection();
 
+    // The tenant-name rule, at the one place a tenant is auto-registered: the
+    // core provisions any tenant it is asked about, so a name outside
+    // [a-z0-9_] would otherwise become a schema and a public.tenants row.
+    if (!tenant.empty() && !is_valid_tenant_name(tenant)) {
+        connection_pool_->release(conn);
+        SERVER_LOG_WARN("Database::create_tenant_schema",
+                        "refused to provision a tenant that is not a tenant name ([a-z0-9_])");
+        return Result<void>::err("invalid tenant name: expected [a-z0-9_]");
+    }
+
     // Create tenant schema if it doesn't exist - according to specifications
     std::string schema_name = get_schema_prefix(tenant); // Always use prefix to avoid conflicts with reserved keywords like "default"
 
@@ -4833,6 +4844,28 @@ Result<void> Database::create_tenant_schema(const std::string& tenant,
         "EXCEPTION WHEN duplicate_object THEN NULL; "
         "END $$;";
     res = PQexec(pg_conn, add_named_unique.c_str());
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) { PQclear(res); }
+    else { PQclear(res); }
+
+    // effect is a two-valued enum (0 = ALLOW, 1 = DENY) stored as a bare
+    // INTEGER. Refuse any other value at write time. NOT VALID: the constraint
+    // applies to new and updated rows only, so an existing stray row can never
+    // make schema setup (and therefore startup) fail; the evaluator already
+    // treats such a row as DENY. Looked up first so a restart does not take the
+    // ALTER TABLE lock once the constraint exists; duplicate_object covers two
+    // processes racing to add it. Failure is non-fatal, like the other
+    // constraint migrations here.
+    std::string add_effect_check =
+        "DO $$ BEGIN "
+        "  IF NOT EXISTS (SELECT 1 FROM pg_constraint "
+        "                  WHERE conrelid = ('\"" + escaped_schema + "\".acls')::regclass "
+        "                    AND conname = 'acls_effect_valid') THEN "
+        "    ALTER TABLE \"" + escaped_schema + "\".acls "
+        "    ADD CONSTRAINT acls_effect_valid CHECK (effect IN (0, 1)) NOT VALID; "
+        "  END IF; "
+        "EXCEPTION WHEN duplicate_object THEN NULL; "
+        "END $$;";
+    res = PQexec(pg_conn, add_effect_check.c_str());
     if (PQresultStatus(res) != PGRES_COMMAND_OK) { PQclear(res); }
     else { PQclear(res); }
 
@@ -5671,6 +5704,10 @@ Result<void> Database::check_connection() const {
     return Result<void>::ok();
 }
 
+// What get_schema_prefix answers for a tenant that is not a tenant name. The
+// hyphen makes it unreachable from any valid name ("tenant_" + [a-z0-9_]+).
+const char* const Database::kInvalidTenantSchema = "tenant_-invalid-";
+
 std::string Database::escape_string(const std::string& str, PGconn* conn) const {
     int error;
     char* escaped = PQescapeLiteral(conn, str.c_str(), str.length());
@@ -5703,6 +5740,15 @@ std::string Database::get_schema_prefix(const std::string& tenant) const {
     // Always prefix with "tenant_" to avoid conflicts with reserved keywords like "default"
     if (tenant.empty()) {
         return "tenant_default";  // Use tenant_default instead of just "default"
+    }
+    // The tenant-name rule. A name outside [a-z0-9_] used to be sanitised by
+    // DELETING the bytes validate_schema_name rejects, so "acme." / "ac-me" /
+    // "../acme" all addressed tenant acme's schema. Such a name now maps to a
+    // schema no valid tenant can have and create_tenant_schema never creates:
+    // quoted it does not exist, unquoted it is a syntax error. Either way the
+    // query fails; it never reaches another tenant's data.
+    if (!is_valid_tenant_name(tenant)) {
+        return kInvalidTenantSchema;
     }
     return validate_schema_name("tenant_" + tenant);
 }
@@ -6682,7 +6728,7 @@ Result<std::vector<IDatabase::AclEntry>> Database::get_acls_for_resource(const s
     std::string schema = get_schema_prefix(tenant);
 
     std::string query_sql =
-        "SELECT resource_uid, principal, principal_type, permissions, effect "
+        "SELECT resource_uid, principal, principal_type, permissions, effect, id "
         "FROM " + schema + ".acls WHERE resource_uid = $1;";
     const char* param_values[1] = {resource_uid.c_str()};
 
@@ -6704,6 +6750,7 @@ Result<std::vector<IDatabase::AclEntry>> Database::get_acls_for_resource(const s
         entry.type = std::stoi(PQgetvalue(res, i, 2));
         entry.permissions = std::stoi(PQgetvalue(res, i, 3));
         entry.effect = std::stoi(PQgetvalue(res, i, 4));
+        entry.id = std::stoll(PQgetvalue(res, i, 5));
 
         acls.push_back(entry);
     }
@@ -6730,7 +6777,7 @@ Result<std::vector<IDatabase::AclEntry>> Database::get_user_acls(const std::stri
     // Filter by principal_type so user/role/claim names in the same namespace
     // are not conflated (e.g. a user "alice" and a role "alice").
     std::string query_sql =
-        "SELECT resource_uid, principal, principal_type, permissions, effect "
+        "SELECT resource_uid, principal, principal_type, permissions, effect, id "
         "FROM " + schema + ".acls "
         "WHERE resource_uid = $1 AND principal = $2 AND principal_type = $3;";
     std::string type_str = std::to_string(type);
@@ -6754,6 +6801,7 @@ Result<std::vector<IDatabase::AclEntry>> Database::get_user_acls(const std::stri
         entry.type = std::stoi(PQgetvalue(res, i, 2));
         entry.permissions = std::stoi(PQgetvalue(res, i, 3));
         entry.effect = std::stoi(PQgetvalue(res, i, 4));
+        entry.id = std::stoll(PQgetvalue(res, i, 5));
 
         acls.push_back(entry);
     }

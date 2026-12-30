@@ -108,7 +108,13 @@ bool load_service_admin_context(ServiceAdminContext& out) {
     // reach the same database, or it stores credentials the core cannot verify.
     char program_name[] = "fileengine_cli";
     char* fake_argv[] = {program_name, nullptr};
-    fileengine::Config config = fileengine::ConfigLoader::load_config(1, fake_argv);
+    fileengine::Config config;
+    try {
+        config = fileengine::ConfigLoader::load_config(1, fake_argv);
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << "\n";   // names the malformed key
+        return false;
+    }
 
     // Silence the core logger's console output for this process. The Database
     // layer logs at INFO on stdout, and stdout is where the secret goes and

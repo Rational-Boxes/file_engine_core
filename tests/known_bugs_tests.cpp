@@ -13,20 +13,18 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-// KNOWN PRODUCT BUGS, pinned so they flip when fixed.
+// REGRESSION TESTS for product bugs B1-B4 (TESTING_REPORT.md).
 //
-// Each mode asserts the CORRECT (documented) behaviour and therefore FAILS
-// today. ctest registers every mode with WILL_FAIL, so today's failure reports
-// as a pass — and the day a fix lands, the mode passes, ctest reports it
-// FAILED, and whoever fixed it removes the WILL_FAIL (and this mode moves into
-// the ordinary suite). Found by the seeded fuzzing in fuzz_parsers_tests.cpp,
-// 2026-12-30. See TESTING_REPORT.md "Product bugs found".
+// Found by the seeded fuzzing in fuzz_parsers_tests.cpp on 2026-12-30 and
+// first pinned as known bugs (each mode passed only while it printed "[BUG]").
+// Fixed on fix/hardening-findings; each mode now asserts the documented
+// behaviour, prints "[ok]" per check, and exits non-zero if a bug returns.
 //
 //   known_bugs_tests <mode>
-//     v2_range_length_overflow   Reader::read_range wraps offset+length
-//     detail_int_overflow        detail_from_json wraps integers > INT64_MAX
-//     canonical_invalid_utf8     json_quote passes invalid UTF-8 through as bad \u escapes
-//     config_numeric_validation  numeric config keys are not range-checked or validated
+//     v2_range_length_overflow   Reader::read_range clamps a length near UINT64_MAX
+//     detail_int_overflow        detail_from_json refuses integers > INT64_MAX
+//     canonical_invalid_utf8     json_quote turns invalid UTF-8 into U+FFFD
+//     config_numeric_validation  numeric config keys are validated and named
 
 #include "fileengine/accountability.h"
 #include "fileengine/config_loader.h"
@@ -39,6 +37,7 @@
 #include <iostream>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 using namespace fileengine;
@@ -101,7 +100,20 @@ int canonical_invalid_utf8() {
         AccountabilityDetail d;
         d.set("k", bad);
         const std::string cj = d.canonical_json();
-        expect(cj.find("\\ufffd") != std::string::npos, "invalid UTF-8 becomes U+FFFD, got " + cj);
+        expect(cj.find("\\ufffd") != std::string::npos && cj.find("\\u0000") == std::string::npos &&
+                   cj.find("\\ud8") == std::string::npos && cj.find("\\udc") == std::string::npos,
+               "invalid UTF-8 becomes U+FFFD, got " + cj);
+    }
+    // The boundaries either side of each refusal still encode as before.
+    const std::pair<std::string, std::string> valid[] = {
+        {"\x7f", "\x7f"}, {"\xc2\x80", "\\u0080"}, {"\xe0\xa0\x80", "\\u0800"},
+        {"\xed\x9f\xbf", "\\ud7ff"}, {"\xee\x80\x80", "\\ue000"},
+        {"\xf0\x90\x80\x80", "\\ud800\\udc00"}, {"\xf4\x8f\xbf\xbf", "\\udbff\\udfff"}};
+    for (const auto& [in, want] : valid) {
+        AccountabilityDetail d;
+        d.set("k", in);
+        const std::string cj = d.canonical_json();
+        expect(cj == "{\"k\":\"" + want + "\"}", "valid UTF-8 is unchanged, got " + cj);
     }
     return failures ? 1 : 0;
 }
@@ -114,8 +126,10 @@ int config_numeric_validation() {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("fe_known_bug_cfg_" + std::to_string(::getpid()));
     fs::create_directories(dir);
-    ::unsetenv("FILEENGINE_PG_PORT");
-    ::unsetenv("FILEENGINE_MAX_CACHE_SIZE_MB");
+    for (const char* k : {"FILEENGINE_PG_PORT", "FILEENGINE_MAX_CACHE_SIZE_MB", "FILEENGINE_GRPC_PORT",
+                          "FILEENGINE_CACHE_THRESHOLD", "FILEENGINE_STORAGE_WRITE_FORMAT",
+                          "FILEENGINE_HTTP_THREAD_POOL"})
+        ::unsetenv(k);
     const fs::path previous = fs::current_path();
 
     auto load = [&](const std::string& body, std::string& thrown) {
@@ -142,6 +156,24 @@ int config_numeric_validation() {
         Config c = load("FILEENGINE_MAX_CACHE_SIZE_MB=-1\n", thrown);
         expect(!thrown.empty() || c.max_cache_size_mb == 1024,
                "FILEENGINE_MAX_CACHE_SIZE_MB=-1 is refused (got " + std::to_string(c.max_cache_size_mb) + ")");
+    }
+    for (const char* body : {"FILEENGINE_STORAGE_WRITE_FORMAT=abc\n", "FILEENGINE_STORAGE_WRITE_FORMAT=3\n",
+                             "FILEENGINE_CACHE_THRESHOLD=nan\n", "FILEENGINE_CACHE_THRESHOLD=1.5\n",
+                             "FILEENGINE_GRPC_PORT=99999999999999999999\n", "FILEENGINE_HTTP_THREAD_POOL=0\n"}) {
+        std::string thrown;
+        load(body, thrown);
+        const std::string key = std::string(body).substr(0, std::string(body).find('='));
+        expect(thrown.find(key) != std::string::npos,
+               std::string(body).substr(0, std::string(body).size() - 1) + " is refused by key (threw: " + thrown + ")");
+    }
+    {
+        // Valid values are still read, including surrounding blanks and a '+'.
+        std::string thrown;
+        Config c = load("FILEENGINE_PG_PORT=5434\nFILEENGINE_GRPC_PORT=+50052\nFILEENGINE_CACHE_THRESHOLD=0.5\n"
+                        "FILEENGINE_STORAGE_WRITE_FORMAT=2\nFILEENGINE_MAX_CACHE_SIZE_MB=0\n", thrown);
+        expect(thrown.empty() && c.db_port == 5434 && c.server_port == 50052 && c.cache_threshold == 0.5 &&
+                   c.storage_write_format == 2 && c.max_cache_size_mb == 0,
+               "valid numeric values are accepted (threw: " + thrown + ")");
     }
     {
         std::string thrown;

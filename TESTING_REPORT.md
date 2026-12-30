@@ -9,8 +9,8 @@ cd build && make -j4                      # existing Release build directory
 ctest --output-on-failure                 # everything (serially; do NOT use ctest -j, see below)
 ctest -L unit                             # no infrastructure
 ctest -L fuzz                             # the seeded fuzz suite only
-ctest -L known_bug                        # pinned product bugs (pass while the bug exists)
-python3 tests/mutation/run_mutations.py   # curated mutation harness (all 26 cases)
+ctest -L regression                       # B1-B4 regressions (formerly the known_bug pins; none are left)
+python3 tests/mutation/run_mutations.py   # curated mutation harness (all 43 cases)
 python3 tests/mutation/run_mutations.py M05 M13   # selected cases
 FUZZ_ITERATIONS=2000 FUZZ_SEED=7 ./build/tests/fuzz_parsers_tests
 ```
@@ -105,10 +105,10 @@ targets at the end. `git status` showed `core/` and `cli/` clean after the run.
 | `escapeFilter` / `escapeRdn` (lossless + no bare metacharacters), `effectiveRoles` never emits reserved roles | test_cli_directory_rules | 200 (also 5000) | all adversarial strings, injection seeds `x)(\|(uid=*` | clean |
 | `.env` string value parse (FILEENGINE_PG_HOST) vs documented trim/quote rules, with junk lines | test_config_precedence | 100 | NUL, invalid UTF-8, 100k lines, comments containing the key | clean |
 
-## Product bugs found (pinned; each passes while the bug exists and FAILS once fixed)
+## Product bugs found (all six FIXED on `fix/hardening-findings`; see "Resolved" below)
 
-Pinned with `PASS_REGULAR_EXPRESSION "\[BUG\]"`: when the bug is fixed the test stops printing `[BUG]` and ctest
-reports it failed, at which point remove the pin. None of these were fixed.
+Originally pinned with `PASS_REGULAR_EXPRESSION "\[BUG\]"`. The pins are gone: B1-B4 are now the ordinary
+`regression_*` tests and B5/B6 are two normal cases inside `test_security_acl`. The table records the bugs as found.
 
 | test | bug | severity / reachability |
 |---|---|---|
@@ -129,8 +129,183 @@ empty final block's tag are unauthenticated, but changing them does not change t
 
 ## Remaining gaps / recommendations
 
-- Run the DB-backed live suites against a real :5434 Postgres. None of them ran in this session.
 - Delete the 13 unbuilt `tests/*.cpp` files and the root-level `test_*.cpp` files, or register them; update `CLAUDE.md`'s test table.
 - The shell suites still depend on CLI output markers (the CLI exits 0 on refusal, a known open product decision).
-- Mutation coverage is curated (26 cases). The gRPC handler layer (`grpc_service.cpp`) and `database.cpp` have no
+- Mutation coverage is curated (33 cases). The gRPC handler layer (`grpc_service.cpp`) and `database.cpp` have no
   hermetic tests and no mutants, because they need a live DB or server.
+
+## Resolved (fix/hardening-findings, 2026-12-30)
+
+| bug | fix |
+|---|---|
+| **B5** (P0, fail-open) | `core/src/acl_manager.cpp` `calculate_effective_permissions`: only `effect == ALLOW` grants. Any other value, DENY or an unknown number, counts as a DENY in its tier. Schema: `core/src/database.cpp` adds `CHECK acls_effect_valid (effect IN (0,1)) NOT VALID`. It is additive and idempotent: `pg_constraint` is looked up first and `duplicate_object` is swallowed. It is also non-fatal like the other constraint migrations, and NOT VALID, so an existing stray row cannot make startup fail. |
+| **B6** | `core/src/acl_manager.cpp` `ancestors_readable` walks with `get_file_by_uid_include_deleted`, so a soft-deleted resource is still subject to parent traversal. The documented model settles this: "a DENY READ on a folder hides its whole subtree" (ACL defaults) and "Parent-traversal ... fails closed" (`design_documents/SECURITY_REVIEW_2026-07.md`), with no exception for deleted items. Effect: a user denied READ on a folder can no longer UNDELETE or VIEW_VERSIONS a trashed file inside it. |
+| **B4** | `core/src/config_loader.cpp`: every numeric key goes through `cfg_int`/`cfg_ll`/`cfg_size`/`cfg_fraction`. The whole trimmed value must be a number in the key's range, or `load_config` throws `invalid configuration: KEY='value' must be ...`. `core/src/server.cpp` and `cli/src/service_admin.cpp` catch it, print it and exit 1 instead of calling `terminate()`. |
+| **B1** | `core/src/storage_format_v2.cpp` `Reader::read_range`: the clamp is `length > total - offset`, which cannot wrap. |
+| **B2** | `core/src/accountability.cpp` `detail_from_json`: an unsigned integer above INT64_MAX is refused, not wrapped. |
+| **B3** | `core/src/accountability.cpp` `json_quote`: overlong forms, encoded surrogates and code points above U+10FFFF become U+FFFD per byte, matching Python's `bytes.decode(errors="replace")` for these inputs. |
+
+Tests: the 6 pins became normal tests. The ACL fuzz oracle now also draws effects 2 and -1, treated as DENY.
+`regression_config_numeric_validation` also checks that valid values (`+50052`, padding, `0.5`, format `2`) are still
+accepted, and `regression_canonical_invalid_utf8` checks the valid boundary code points either side of each refusal.
+`tests/test_acl_rbac_comprehensive.cpp`'s mock returned nothing from `get_file_by_uid_include_deleted`, which would
+have switched traversal off silently under the B6 fix. It now mirrors `get_file_by_uid`.
+`tests/accountability_live_tests.cpp` `test_tenant_chains_are_independent` never registered its two tenants for
+teardown, so every run leaked two schemas and two `public.tenants` rows. It now registers them. About 90 rows from
+earlier runs are still in the dev DB and were left alone, because they were not created in this session.
+
+Mutation: M17 was retargeted to the new clamp line, and M27-M33 were added (B5, B6, B1, B2, B3, and B4 twice:
+trailing junk and range). **33/33 killed, 0 survived.**
+
+Verified against the dev Postgres (:5434) with a throwaway schema `fixverify_fec_effect_<pid>`, which was dropped
+afterwards. With an existing `effect=2` row present, the migration succeeds and the constraint is left unvalidated.
+Running it a second time is a no-op. A new `effect=3` insert is refused and `effect=1` is accepted. The live suites'
+own tenant schemas also showed the constraint after `create_tenant_schema`.
+
+### Resolved by decision (2026-12-30)
+
+Commit `04d9259` on `fix/hardening-findings`.
+
+**Decision 4: an unknown ACL effect is DENY, and it is logged.** The evaluation was already DENY (B5). Now
+`AclManager::rule_from_row` (`core/src/acl_manager.cpp`, used by both ACL reads) emits
+`SERVER_LOG_WARN("AclManager", "ACL row with unknown effect N evaluated as DENY: tenant='t' resource_uid='u' acl_id=K ...")`.
+The principal is not logged; the resource uid and row id identify the row. `IDatabase::AclEntry` now carries `id`
+(`acls.id`, selected by `get_acls_for_resource` and `get_user_acls`). The log cannot flood: ACL rows are re-read on
+every check outside a request-scoped cache, so `UnknownEffectLogLimiter` (`acl_manager.h`) logs each
+(tenant, resource, row id) once. The set of reported rows is bounded at 4096; past that, at most one warning per 60 s,
+carrying the count suppressed since the last one. The core had no rate-limit pattern to reuse, so this is new.
+Tests: `test_unknown_effect_is_logged_once_per_row` (50 checks over one bad row give 1 warning; a second row, or the
+same id on another resource, gets its own; ALLOW/DENY rows never log) and `test_unknown_effect_limiter_is_bounded`
+(test_security_acl, 118 checks). Mutants M34 (warn on every read), M35 (no rate limit past the bound), M36 (no warning).
+
+**Decision 1: one tenant-name rule, applied in the core too.** A tenant name taken from a request is valid only if,
+lower-cased, it fully matches `[a-z0-9_]+` (new `core/include/fileengine/tenant_name.h`: `is_valid_tenant_name`,
+`normalize_tenant_name`). What the core did with a tenant string before this, found by reading every path a request's
+tenant reaches:
+
+| where | before | now |
+|---|---|---|
+| gRPC `AuthenticationContext.tenant` (every RPC) and top-level `tenant` fields (`TenantStateRequest`, `StorageUsageRequest`, `TenantStorageRequest`, `TriggerSyncRequest`) | taken verbatim (`get_tenant_from_auth_context`); no check anywhere | `ServiceAuthInterceptor` checks every `/fileengine_rpc.FileService/` request at `POST_RECV_MESSAGE` by protobuf reflection (`check_request_tenants`, `core/src/service_auth_interceptor.cpp`). A case variant is lower-cased in place, so the handler, the permission check and the audit all see the stored form. Anything else gets `INVALID_ARGUMENT` ("auth.tenant is not a tenant name"), delivered through the existing verdict that every handler returns first, and never overwriting an earlier auth refusal. `StreamFileUpload` reads its messages inside the handler, so it checks its first message itself. `get_tenant_from_auth_context` applies the same normalisation as a second line. Empty is unchanged (default tenant / "all tenants"). |
+| schema name (`Database::get_schema_prefix`, used by every tenant query) | `validate_schema_name("tenant_" + t)` **deleted** the bytes it rejected, so `acme.`, `ac-me`, `../acme` and `a.c.m.e` all addressed tenant **acme's** schema while being a different tenant to the registry and the tenant-state gate (aliasing, and a way past a suspension of `acme` for a trusted caller that sends such a name). Mixed case gave a separate quoted schema (`tenant_ACME`) | a non-name maps to `tenant_-invalid-`, which no valid tenant can produce and nothing creates: quoted it does not exist, unquoted it is a syntax error. The query fails and never reaches another tenant's rows |
+| auto-registration (`Database::create_tenant_schema`, reached lazily from `TenantManager`; see admin_master_control-build memory: "the core registers any tenant it is asked about") | any string became a schema plus a `public.tenants` row in state `live` (prod has pre-rule rows such as `filenginetest-drive`) | refused with `invalid tenant name: expected [a-z0-9_]` and a WARN; no schema, no registry row |
+| local storage directory (`Storage::create_tenant_directory`, `get_storage_path`: `base + "/" + tenant`) and S3 key prefix (`tenant + "/" + key`) | raw name: `../x` created a directory **outside** the storage root and an object key outside the tenant's prefix | not changed in `Storage`/`S3Storage` themselves; `TenantManager::get_tenant_context` now returns `nullptr` for a non-name (and `initialize_tenant` returns false), so no storage or object store is built for one. Every content path takes its storage from that context. Listed under Still open as a defence-in-depth gap |
+| all-tenant sweeps (`list_pending_erasures`, object-store sync, `/v1/status`) | iterate `public.tenants` | unchanged; a pre-rule row now gets no context and is skipped (`continue`, as for any unreachable tenant) |
+
+Tests:
+- `tenant_name_interceptor_tests` (new, `unit`): a real in-process gRPC server on loopback with the production
+  `ServiceAuthInterceptor` (migration mode, no DB) in front of a stub `FileService`. Unary, top-level-field and
+  server-streaming requests with `x,ou=other`, `acme-drive`, `../acme`, `acme.`, `a b`, `a\0b` get INVALID_ARGUMENT;
+  `ACME` arrives at the handler as `acme`; the call after a refusal on a reused worker thread is served normally.
+  24 checks. This is the only test of the hook ordering, and it passes.
+- `fuzz_parsers_tests` target `tenant_name`: random bytes 0..255, mutations of DN/traversal seeds, the 100k/NUL/UTF-8
+  adversarial strings; an independent oracle predicts `normalize_tenant_name`, `is_valid_tenant_name` and the verdict and
+  in-place lower-casing of `check_request_tenants` on `MakeDirectoryRequest` and `TenantStateRequest`.
+- `tenant_state_live_tests` `test_tenant_name_rule` (dev Postgres): for `<a>.`, `<a>-drive`, `../<a>`, `<a> `,
+  `x,ou=other<pid>`, `TS_<pid>_A`, `<a>\n` and a UTF-8 name, `create_tenant_schema` refuses, no registry row exists, and
+  `get_file_by_uid` for a file seeded in tenant `<a>` does NOT find it (it did before: the sanitiser aliased the
+  schema). A `TenantManager` over a throwaway storage root gives no context for `../escaped<pid>`, `<a>.`, `TNR<pid>-x`
+  and creates no directory outside the root. 94 checks. The test removes any schema/registry row a mutant creates.
+- `storage_range_live_tests` named its fixture tenants `rng_<pid>_v2-compressed` etc. The rule refuses those (4 fixtures
+  failed), so the fixture now uses `_`. This is exactly the behaviour change in the deploy note below.
+
+Mutants M37 (`-`/`.` accepted), M38 (auth tenant unchecked), M39 (no lower-casing), M40 (interceptor refusal dropped),
+M41 (schema aliasing back), M42 (auto-registration back), M43 (tenant manager builds a context for a non-name).
+Result over the whole harness: **43/43 killed, 0 survived**.
+
+After (serial `ctest`, .env sourced for the S3 suites, dev Postgres/MinIO/Redis up, core stopped): 45 registered,
+**42 passed, 0 failed, 3 skipped** (`thread_lifecycle_stress`, `load_stress` need the stack;
+`service_bootstrap_live_tests` refuses the shared DB, as before). Fuzz clean at the default and at
+`FUZZ_ITERATIONS=1000` with `FUZZ_SEED=7` and `424242` (`fuzz_parsers_tests`, `test_security_acl`,
+`test_cli_directory_rules`, `test_config_precedence`). No `tenant_-invalid-` schema and no test registry row with a
+non-name were left in the dev DB after the harness run.
+
+Not covered by a test: the `StreamFileUpload` first-message check (it needs the full `GRPCFileService`; the
+interceptor test's stub has no upload handler). The refusal WARN in the interceptor is not rate-limited. The gRPC port
+is trusted-access (loopback / container network), so only a misbehaving door could produce volume.
+
+### Test results after (serial `ctest`, dev Postgres :5434 + MinIO :9000 + Redis :6379 up, core/services stopped)
+
+44 registered: **41 passed, 0 failed, 3 skipped.** Every live suite now passes:
+`storage_pipeline`, `tenant_state`, `acl_root_inheritance`, `storage_range`, `storage_write_path_parity`,
+`copy_restore`, `version_id_clash`, `accountability`, `acl_subtree`, `tenant_storage`, `service_bootstrap_e2e`,
+`pool_lifecycle`, `multipart_abort_integration` and `test_s3_integration`. The skips:
+`thread_lifecycle_stress` and `load_stress` need the running FileEngine stack, which was not started per the brief.
+`service_bootstrap_live_tests` refuses the shared `fileengine` database because it empties the global credential
+tables. That is correct here, since other suites rely on those tables. It needs a throwaway `FILEENGINE_PG_DATABASE`. Its e2e sibling passed.
+Fuzz: default seed, plus `FUZZ_ITERATIONS=1000` with `FUZZ_SEED=7` and `FUZZ_SEED=424242`, all clean for
+`fuzz_parsers_tests`, `test_security_acl`, `test_cli_directory_rules` and `test_config_precedence`.
+The shell suites (`test_permissions.sh` and others) still need a running core and were not run.
+
+### Deploy notes
+
+- **Production config must parse.** The core, and `fileengine_cli service-token`, now REFUSE TO START on a malformed
+  or out-of-range numeric setting. Before this change such a value was silently truncated, wrapped or zeroed. Check
+  these keys in the production env (`.env`, `/etc/fileengine/core.conf`, container env):
+  `FILEENGINE_PG_PORT`, `FILEENGINE_PG_REPLICA_PORT`, `FILEENGINE_GRPC_PORT`, `FILEENGINE_HTTP_METRICS_PORT`,
+  `FILEENGINE_REDIS_PORT`/`REDDIS_PORT` (all 1-65535), `FILEENGINE_REDIS_DB`/`REDDIS_DB` (>= 0),
+  `FILEENGINE_HTTP_THREAD_POOL` (1-4096), `FILEENGINE_STORAGE_WRITE_FORMAT` (1 or 2; `atoi` used to turn junk into 0,
+  which wrote v1), `FILEENGINE_S3_RETRY_SECONDS` (>= 1), `FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION`,
+  `FILEENGINE_SERVICE_MAP_CACHE_TTL`, `FILEENGINE_LOG_RETENTION_DAYS` (>= 0), `FILEENGINE_LOG_ROTATION_SIZE_MB` (>= 1),
+  `FILEENGINE_MAX_CACHE_SIZE_MB` (>= 0), `FILEENGINE_EVENTS_STREAM_MAXLEN`, `FILEENGINE_AUDIT_STREAM_MAXLEN`,
+  `FILEENGINE_EVENTS_OUTBOX_CAPACITY` (>= 1), `FILEENGINE_CACHE_THRESHOLD` (finite, 0-1).
+  `parse_env_file` does not strip inline comments, so `FILEENGINE_PG_PORT=5432 # db` used to read as 5432 and is now
+  refused. A read-only check of `scripts/Ansible` (roles + inventory) found only plain values, for example
+  `fileengine_core_storage_write_format: 2`, so it should pass. Production itself was not read.
+- Schema: on first start each tenant's `acls` table gets `acls_effect_valid` (NOT VALID). The brief ALTER TABLE lock
+  is taken once per tenant. To find pre-existing stray rows (the evaluator now treats them as DENY):
+  `SELECT * FROM <schema>.acls WHERE effect NOT IN (0,1)`.
+- **Tenant names (decision 1).** The core now answers `INVALID_ARGUMENT` for any request whose tenant (auth context
+  or a `tenant` field) is not `[a-z0-9_]` once lower-cased. It no longer provisions such a tenant, and serves it
+  nothing. Before deploying, list the registry rows this affects:
+  `SELECT tenant_id FROM public.tenants WHERE tenant_id !~ '^[a-z0-9_]+$';` (prod is known to have pre-rule rows such
+  as `filenginetest-drive`; their schemas, e.g. `tenant_filenginetestdrive`, stop being reached by anything, including
+  the object-store sync and the erasure sweep). Also check for mixed-case rows
+  (`WHERE tenant_id <> lower(tenant_id)`): such a tenant's data sits in a quoted mixed-case schema the core will no
+  longer address. Deploy the doors' rule (http_bridge, webdav_bridge) together with this, so a client sees the door's
+  400 rather than a core INVALID_ARGUMENT. Production was not read.
+- **Logs.** A new WARN `ACL row with unknown effect ...` appears once per stray `acls` row (see the query above for
+  `effect NOT IN (0,1)`), and `refused ... is not a tenant name` / `refused a tenant that is not a tenant name` when a
+  non-name is sent.
+- Behaviour: a user denied READ on a folder can no longer undelete, or list the versions of, a trashed file inside
+  it (B6). Admin bypasses are unchanged.
+
+### Decisions needed
+
+- None open. The unknown-effect choice (DENY in its tier) was confirmed by decision 4 on 2026-12-30, which also asked
+  for it to be logged; see below.
+
+### Still open
+
+- The tenant_admin bypass accepts undefined permission bits (observation above, unpinned). It is harmless while no
+  operation checks an undefined bit. No fix was made because it is not a pinned bug and changing bypass semantics
+  needs a decision.
+- `json_quote` emits one U+FFFD per byte of a TRUNCATED multi-byte sequence (for example a lone `E2 82` at the end).
+  Python's maximal-subpart rule emits one. This is a cross-repo hash detail that predates B3 and is unreachable from
+  Postgres UTF8 columns.
+- `Storage` / `S3Storage` still build paths and keys from the raw tenant string. Every caller now gets its storage from
+  a `TenantManager` context, which a non-name cannot obtain, but the classes themselves do not refuse one
+  (defence in depth; `multipart_abort_integration` still calls `S3Storage` directly with `itest-multipart-<pid>`).
+- Restored (undeleted) folders still do not re-inherit root rules (separate known follow-up, not this branch).
+
+## Found in the dev-stack integration run (2026-12-30)
+
+- **The tenant-name interceptor refused the global accountability chain key.**
+  audit_service asks `ListAccountabilityRecords` for tenant `*global*` (the
+  tenant-lifecycle chain). The new interceptor refused it with INVALID_ARGUMENT,
+  so the audit writer held entry 1784055952915-0 pending and the accountability
+  poller failed every pass. Fixed in b5015ba: `*global*` is exempt in that one
+  request's top-level `tenant` only. It is still refused as an auth-context
+  tenant and on every other RPC. Covered by `tenant_name_interceptor_tests`
+  (29 checks) and mutant **M44** (killed).
+- **Observed, not fixed: SIGTERM took 94 s.** `grpc::Server::Shutdown` waited
+  for about 49 handler threads queued on one mutex in `CacheManager::is_cached`
+  while a background thread made S3 calls (`S3Storage::delete_file` ->
+  `HeadObject`). The process drained and exited; it was not deadlocked. A held
+  cache lock across network I/O is the likely cause. Not reproduced in a test.
+- **Expected noise:** the 3 legacy hyphenated dev tenants (for example
+  `fileenginetest-drive`) resolve to `tenant_-invalid-`, so background sweeps
+  log `relation "tenant_-invalid-.files" does not exist` on each pass.
+  Production has no such tenants.
+- The full `ctest -LE stress` re-run after b5015ba was stopped by the host for
+  low memory before it finished, so it has **no result**. The targeted tests
+  and M44 passed.

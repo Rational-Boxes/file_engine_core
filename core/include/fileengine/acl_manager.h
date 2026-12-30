@@ -18,9 +18,14 @@
 #include "types.h"
 #include <string>
 #include "accountability.h"
+#include "IDatabase.h"
 #include <vector>
 #include <memory>
 #include <map>
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <set>
 
 namespace fileengine {
 
@@ -191,6 +196,30 @@ struct ACLRule {
 };
 
 class IDatabase;
+
+// Decides whether an ACL row with an unknown effect is logged, so the warning
+// cannot flood: each (tenant, resource, row id) is logged ONCE. The set of rows
+// already reported is bounded (kMaxRows); past that, at most one warning per
+// kInterval for rows not yet seen, the rest counted as suppressed. A stray row
+// is re-read on every ACL cache miss, so without this a single bad row on a
+// busy folder would log once per request.
+class UnknownEffectLogLimiter {
+public:
+    static constexpr std::size_t kMaxRows = 4096;
+    static constexpr std::chrono::seconds kInterval{60};
+
+    // True if this row's warning should be emitted now. `suppressed` (optional)
+    // receives how many warnings were withheld since the last emitted one.
+    bool should_log(const std::string& key, std::chrono::steady_clock::time_point now,
+                    std::size_t* suppressed = nullptr);
+
+private:
+    std::mutex mu_;
+    std::set<std::string> seen_;
+    std::chrono::steady_clock::time_point last_overflow_log_{};
+    bool overflow_logged_ = false;
+    std::size_t suppressed_ = 0;
+};
 
 // Reserved role names. A user whose effective roles (request_roles ∪ DB-stored
 // roles) contain either of these bypasses all ACL checks for the resource. There
@@ -421,10 +450,22 @@ public:
     bool has_deleted_ancestor(const std::string& resource_uid,
                               const std::string& tenant = "");
 
+    // How many unknown-effect warnings this manager has emitted (for tests and
+    // diagnostics; see UnknownEffectLogLimiter).
+    std::size_t unknown_effect_warnings() const { return unknown_effect_warnings_.load(); }
+
 private:
     std::shared_ptr<IDatabase> db_;
     bool default_world_readable_ = false;
     bool default_read_ = true;
+    UnknownEffectLogLimiter unknown_effect_limiter_;
+    std::atomic<std::size_t> unknown_effect_warnings_{0};
+
+    // Converts a stored row to a rule. An effect that is neither ALLOW nor DENY
+    // is kept as is (calculate_effective_permissions evaluates it as DENY) and
+    // logged, rate-limited, with tenant, resource and row id.
+    ACLRule rule_from_row(const IDatabase::AclEntry& row, const std::string& resource_uid,
+                          const std::string& tenant);
     
     // Internal helper to get user permissions from the database
     Result<std::vector<ACLRule>> get_user_acls(const std::string& resource_uid, 

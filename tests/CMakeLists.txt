@@ -750,6 +750,19 @@ target_link_libraries(service_credential_tests
 add_test(NAME service_credential_tests COMMAND service_credential_tests)
 set_tests_properties(service_credential_tests PROPERTIES LABELS "unit" TIMEOUT 60)
 
+# The tenant-name rule at the gRPC door, through a real in-process server with
+# the production ServiceAuthInterceptor (decision 1, 2026-12-30). Loopback only.
+add_executable(tenant_name_interceptor_tests tenant_name_interceptor_tests.cpp)
+target_include_directories(tenant_name_interceptor_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/include
+    ${CMAKE_CURRENT_BINARY_DIR}/../core/generated/fileengine
+    ${PROTOBUF_INCLUDE_DIRS}
+    ${GRPCPP_INCLUDE_DIRS})
+target_link_libraries(tenant_name_interceptor_tests
+    fileengine_core proto_lib ${LIBPQ_LIBRARIES} ${GRPCPP_LIBRARIES} ${PROTOBUF_LIBRARIES})
+add_test(NAME tenant_name_interceptor_tests COMMAND tenant_name_interceptor_tests)
+set_tests_properties(tenant_name_interceptor_tests PROPERTIES LABELS "unit" TIMEOUT 60)
+
 # The logger's security-relevant behaviour: a SECURITY entry no configuration
 # can silence, names that never reach the log in clear, and rotation/retention
 # that actually run. No infrastructure — it writes to a scratch directory.
@@ -854,21 +867,16 @@ add_test(NAME fuzz_parsers_tests COMMAND fuzz_parsers_tests)
 set_tests_properties(fuzz_parsers_tests PROPERTIES LABELS "unit;fuzz" TIMEOUT 300)
 
 # ---------------------------------------------------------------------------
-# KNOWN PRODUCT BUGS (known_bugs_tests.cpp). Each mode asserts the documented
-# behaviour and prints "[BUG]" for every violation. The test PASSES only while
-# the bug is still present (PASS_REGULAR_EXPRESSION), so a fix makes it FAIL —
-# at which point delete the entry here and move the mode into the normal suite.
+# REGRESSIONS for the product bugs B1-B4 found by the 2026-12-30 hardening
+# (known_bugs_tests.cpp; TESTING_REPORT.md "Resolved"). They were pinned as
+# known_bug with PASS_REGULAR_EXPRESSION "[BUG]"; fixed on fix/hardening-
+# findings, so each mode is now an ordinary test that fails if its bug returns.
+# B5/B6 (ACL) are part of test_security_acl's normal run.
 # ---------------------------------------------------------------------------
 add_executable(known_bugs_tests known_bugs_tests.cpp)
 target_include_directories(known_bugs_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../core/include)
 target_link_libraries(known_bugs_tests fileengine_core ${LIBPQ_LIBRARIES})
 foreach(mode v2_range_length_overflow detail_int_overflow canonical_invalid_utf8 config_numeric_validation)
-  add_test(NAME known_bug_${mode} COMMAND known_bugs_tests ${mode})
-  set_tests_properties(known_bug_${mode} PROPERTIES
-      LABELS "unit;known_bug" TIMEOUT 60 PASS_REGULAR_EXPRESSION "\\[BUG\\]")
-endforeach()
-foreach(mode unknown-effect deleted-traversal)
-  add_test(NAME known_bug_acl_${mode} COMMAND test_security_acl --known-bug-${mode})
-  set_tests_properties(known_bug_acl_${mode} PROPERTIES
-      LABELS "unit;known_bug" TIMEOUT 60 PASS_REGULAR_EXPRESSION "\\[BUG\\]")
+  add_test(NAME regression_${mode} COMMAND known_bugs_tests ${mode})
+  set_tests_properties(regression_${mode} PROPERTIES LABELS "unit;regression" TIMEOUT 60)
 endforeach()

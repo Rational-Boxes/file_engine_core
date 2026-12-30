@@ -23,8 +23,109 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <charconv>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <stdexcept>
 
 namespace fileengine {
+
+// ---------------------------------------------------------------------------
+// Numeric settings (TESTING_REPORT.md B4). Every numeric key used to go through
+// a bare std::stoi/stoul/stod/atoi, so "5434abc" was read as 5434, a port of
+// 70000 or -5 was accepted, "-1" for a size became SIZE_MAX, atoi turned junk
+// into 0, and "abc" threw std::invalid_argument("stoi") naming no key. Now the
+// whole value must be a number inside the key's range, or loading fails with
+// an error that names the key. Ranges reject only values that cannot work.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct NumericRange { long long min; long long max; };
+
+NumericRange range_for(const std::string& key) {
+    static const std::map<std::string, NumericRange> ranges = {
+        {"FILEENGINE_PG_PORT", {1, 65535}},
+        {"FILEENGINE_PG_REPLICA_PORT", {1, 65535}},
+        {"FILEENGINE_GRPC_PORT", {1, 65535}},
+        {"FILEENGINE_HTTP_METRICS_PORT", {1, 65535}},
+        {"REDDIS_PORT", {1, 65535}},
+        {"FILEENGINE_REDIS_PORT", {1, 65535}},
+        {"--db-port", {1, 65535}},
+        {"--listen-port", {1, 65535}},
+        {"FILEENGINE_HTTP_THREAD_POOL", {1, 4096}},
+        {"--thread-pool-size", {1, 4096}},
+        {"REDDIS_DB", {0, INT_MAX}},
+        {"FILEENGINE_REDIS_DB", {0, INT_MAX}},
+        {"FILEENGINE_STORAGE_WRITE_FORMAT", {1, 2}},
+        {"FILEENGINE_S3_RETRY_SECONDS", {1, INT_MAX}},
+        {"FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION", {0, INT_MAX}},
+        {"FILEENGINE_SERVICE_MAP_CACHE_TTL", {0, INT_MAX}},
+        {"FILEENGINE_LOG_RETENTION_DAYS", {0, INT_MAX}},
+        // MiB counts: bounded so the byte count (x 2^20) cannot overflow.
+        {"FILEENGINE_LOG_ROTATION_SIZE_MB", {1, static_cast<long long>(SIZE_MAX >> 21)}},
+        {"FILEENGINE_MAX_CACHE_SIZE_MB", {0, static_cast<long long>(SIZE_MAX >> 21)}},
+        // XADD MAXLEN ~ 0 empties the stream; a negative one is a Redis error.
+        {"FILEENGINE_EVENTS_STREAM_MAXLEN", {1, LLONG_MAX}},
+        {"FILEENGINE_AUDIT_STREAM_MAXLEN", {1, LLONG_MAX}},
+        // A zero-capacity outbox drops every event.
+        {"FILEENGINE_EVENTS_OUTBOX_CAPACITY", {1, LLONG_MAX}},
+    };
+    auto it = ranges.find(key);
+    return it != ranges.end() ? it->second : NumericRange{LLONG_MIN, LLONG_MAX};
+}
+
+std::string printable_value(const std::string& value) {
+    std::string out;
+    for (unsigned char c : value.substr(0, 64)) out += (c >= 0x20 && c < 0x7f) ? static_cast<char>(c) : '?';
+    if (value.size() > 64) out += "...";
+    return out;
+}
+
+[[noreturn]] void bad_numeric(const std::string& key, const std::string& value, const std::string& want) {
+    throw std::invalid_argument("invalid configuration: " + key + "='" + printable_value(value) +
+                                "' must be " + want);
+}
+
+// The trimmed value must be a whole base-10 integer (optional sign, digits,
+// nothing else) inside the key's range.
+long long cfg_integer(const std::string& key, const std::string& raw) {
+    const NumericRange r = range_for(key);
+    const std::string want = "an integer in [" + std::to_string(r.min) + ", " + std::to_string(r.max) + "]";
+    const auto b = raw.find_first_not_of(" \t\r\n");
+    const std::string v = b == std::string::npos ? "" : raw.substr(b, raw.find_last_not_of(" \t\r\n") - b + 1);
+    long long n = 0;
+    const char* first = v.data();
+    const char* last = v.data() + v.size();
+    if (first != last && *first == '+') ++first;   // from_chars takes '-' but not '+'
+    const auto [end, ec] = std::from_chars(first, last, n);
+    if (v.empty() || ec != std::errc() || end != last || n < r.min || n > r.max) bad_numeric(key, raw, want);
+    return n;
+}
+
+int cfg_int(const std::string& key, const std::string& v) { return static_cast<int>(cfg_integer(key, v)); }
+long long cfg_ll(const std::string& key, const std::string& v) { return cfg_integer(key, v); }
+size_t cfg_size(const std::string& key, const std::string& v) {
+    const long long n = cfg_integer(key, v);
+    if (n < 0) bad_numeric(key, v, "a non-negative integer");
+    return static_cast<size_t>(n);
+}
+
+// FILEENGINE_CACHE_THRESHOLD: a finite fraction in [0, 1]
+// (CacheManager::set_cache_threshold ignores anything else silently).
+double cfg_fraction(const std::string& key, const std::string& raw) {
+    const auto b = raw.find_first_not_of(" \t\r\n");
+    const std::string v = b == std::string::npos ? "" : raw.substr(b, raw.find_last_not_of(" \t\r\n") - b + 1);
+    char* end = nullptr;
+    errno = 0;
+    const double d = v.empty() ? 0.0 : std::strtod(v.c_str(), &end);
+    if (v.empty() || errno != 0 || end != v.c_str() + v.size() || !std::isfinite(d) || d < 0.0 || d > 1.0)
+        bad_numeric(key, raw, "a number in [0, 1]");
+    return d;
+}
+
+}  // namespace
 
 std::string ConfigLoader::get_env_var(const std::string& var, const std::string& default_val) {
     const char* env_val = std::getenv(var.c_str());
@@ -65,21 +166,21 @@ static void apply_events_config(const std::map<std::string, std::string>& vars, 
     // Connection — legacy REDDIS_* first, canonical FILEENGINE_REDIS_* override.
     if (auto v = get("REDDIS_HOST")) apply_redis_host(*v, config);
     if (auto v = get("FILEENGINE_REDIS_HOST")) apply_redis_host(*v, config);
-    if (auto v = get("REDDIS_PORT")) config.events_redis_port = std::stoi(*v);
-    if (auto v = get("FILEENGINE_REDIS_PORT")) config.events_redis_port = std::stoi(*v);
+    if (auto v = get("REDDIS_PORT")) config.events_redis_port = cfg_int("REDDIS_PORT", *v);
+    if (auto v = get("FILEENGINE_REDIS_PORT")) config.events_redis_port = cfg_int("FILEENGINE_REDIS_PORT", *v);
     if (auto v = get("REDDIS_PASSWORD")) config.events_redis_password = *v;
     if (auto v = get("FILEENGINE_REDIS_PASSWORD")) config.events_redis_password = *v;
-    if (auto v = get("REDDIS_DB")) config.events_redis_db = std::stoi(*v);
-    if (auto v = get("FILEENGINE_REDIS_DB")) config.events_redis_db = std::stoi(*v);
+    if (auto v = get("REDDIS_DB")) config.events_redis_db = cfg_int("REDDIS_DB", *v);
+    if (auto v = get("FILEENGINE_REDIS_DB")) config.events_redis_db = cfg_int("FILEENGINE_REDIS_DB", *v);
 
     if (auto v = get("FILEENGINE_EVENTS_STREAM")) config.events_stream = *v;
-    if (auto v = get("FILEENGINE_EVENTS_STREAM_MAXLEN")) config.events_stream_maxlen = std::stoll(*v);
-    if (auto v = get("FILEENGINE_EVENTS_OUTBOX_CAPACITY")) config.events_outbox_capacity = std::stoul(*v);
+    if (auto v = get("FILEENGINE_EVENTS_STREAM_MAXLEN")) config.events_stream_maxlen = cfg_ll("FILEENGINE_EVENTS_STREAM_MAXLEN", *v);
+    if (auto v = get("FILEENGINE_EVENTS_OUTBOX_CAPACITY")) config.events_outbox_capacity = cfg_size("FILEENGINE_EVENTS_OUTBOX_CAPACITY", *v);
 
     // Durable audit stream — shares the Redis connection above.
     if (auto v = get("FILEENGINE_AUDIT_ENABLED")) config.audit_enabled = (*v == "true" || *v == "1");
     if (auto v = get("FILEENGINE_AUDIT_STREAM")) config.audit_stream = *v;
-    if (auto v = get("FILEENGINE_AUDIT_STREAM_MAXLEN")) config.audit_stream_maxlen = std::stoll(*v);
+    if (auto v = get("FILEENGINE_AUDIT_STREAM_MAXLEN")) config.audit_stream_maxlen = cfg_ll("FILEENGINE_AUDIT_STREAM_MAXLEN", *v);
     if (auto v = get("FILEENGINE_AUDIT_WAL_PATH")) config.audit_wal_path = *v;
     if (auto v = get("FILEENGINE_AUDIT_ACCESS_MODE")) config.audit_access_mode = *v;
     if (auto v = get("FILEENGINE_AUDIT_HIDDEN_CHILDREN")) config.audit_hidden_children = (*v == "true" || *v == "1");
@@ -136,7 +237,7 @@ Config ConfigLoader::load_from_file(const std::string& filepath) {
     if (it != env_vars.end()) config.db_host = it->second;
 
     it = env_vars.find("FILEENGINE_PG_PORT");
-    if (it != env_vars.end()) config.db_port = std::stoi(it->second);
+    if (it != env_vars.end()) config.db_port = cfg_int(it->first, it->second);
 
     it = env_vars.find("FILEENGINE_PG_DATABASE");
     if (it != env_vars.end()) config.db_name = it->second;
@@ -165,7 +266,7 @@ Config ConfigLoader::load_from_file(const std::string& filepath) {
             config.secondary_db_host = "localhost";
     }
     it = env_vars.find("FILEENGINE_PG_REPLICA_PORT");
-    if (it != env_vars.end()) config.secondary_db_port = std::stoi(it->second);
+    if (it != env_vars.end()) config.secondary_db_port = cfg_int(it->first, it->second);
     it = env_vars.find("FILEENGINE_PG_REPLICA_DATABASE");
     if (it != env_vars.end()) config.secondary_db_name = it->second;
     it = env_vars.find("FILEENGINE_PG_REPLICA_USER");
@@ -188,7 +289,7 @@ Config ConfigLoader::load_from_file(const std::string& filepath) {
     if (it != env_vars.end()) config.storage_selective_compression = (it->second == "true" || it->second == "TRUE" || it->second == "1");
 
     it = env_vars.find("FILEENGINE_STORAGE_WRITE_FORMAT");
-    if (it != env_vars.end()) config.storage_write_format = std::atoi(it->second.c_str());
+    if (it != env_vars.end()) config.storage_write_format = cfg_int(it->first, it->second);
 
     it = env_vars.find("AT_REST_KEY");
     if (it != env_vars.end()) config.encryption_key = it->second;
@@ -214,10 +315,10 @@ Config ConfigLoader::load_from_file(const std::string& filepath) {
 
     // Cache configuration
     it = env_vars.find("FILEENGINE_CACHE_THRESHOLD");
-    if (it != env_vars.end()) config.cache_threshold = std::stod(it->second);
+    if (it != env_vars.end()) config.cache_threshold = cfg_fraction(it->first, it->second);
 
     it = env_vars.find("FILEENGINE_MAX_CACHE_SIZE_MB");
-    if (it != env_vars.end()) config.max_cache_size_mb = std::stoul(it->second);
+    if (it != env_vars.end()) config.max_cache_size_mb = cfg_size(it->first, it->second);
 
     it = env_vars.find("FILEENGINE_MULTI_TENANT_ENABLED");
     if (it != env_vars.end()) config.multi_tenant_enabled = (it->second == "true" || it->second == "1");
@@ -227,10 +328,10 @@ Config ConfigLoader::load_from_file(const std::string& filepath) {
     if (it != env_vars.end()) config.server_address = it->second;
 
     it = env_vars.find("FILEENGINE_GRPC_PORT");
-    if (it != env_vars.end()) config.server_port = std::stoi(it->second);
+    if (it != env_vars.end()) config.server_port = cfg_int(it->first, it->second);
 
     it = env_vars.find("FILEENGINE_HTTP_THREAD_POOL");
-    if (it != env_vars.end()) config.thread_pool_size = std::stoi(it->second);
+    if (it != env_vars.end()) config.thread_pool_size = cfg_int(it->first, it->second);
 
     // Security configuration
     it = env_vars.find("FILEENGINE_ROOT_USER");
@@ -247,7 +348,7 @@ Config ConfigLoader::load_from_file(const std::string& filepath) {
     it = env_vars.find("FILEENGINE_HTTP_METRICS_ALLOW_IPS");
     if (it != env_vars.end()) config.http_metrics_allow_ips = it->second;
     it = env_vars.find("FILEENGINE_HTTP_METRICS_PORT");
-    if (it != env_vars.end()) config.http_metrics_port = std::stoi(it->second);
+    if (it != env_vars.end()) config.http_metrics_port = cfg_int(it->first, it->second);
     it = env_vars.find("FILEENGINE_METRICS_TENANT_LABEL");
     if (it != env_vars.end()) config.metrics_tenant_label = (it->second == "true" || it->second == "1");
 
@@ -256,7 +357,7 @@ Config ConfigLoader::load_from_file(const std::string& filepath) {
     if (it != env_vars.end()) config.sync_enabled = (it->second == "true" || it->second == "minio" || it->second == "s3");
 
     it = env_vars.find("FILEENGINE_S3_RETRY_SECONDS");
-    if (it != env_vars.end()) config.sync_retry_seconds = std::stoi(it->second);
+    if (it != env_vars.end()) config.sync_retry_seconds = cfg_int(it->first, it->second);
 
     // Logging configuration
     if (env_vars.count("FILEENGINE_LOG_LEVEL")) config.log_level = env_vars.at("FILEENGINE_LOG_LEVEL");
@@ -267,12 +368,12 @@ Config ConfigLoader::load_from_file(const std::string& filepath) {
     if (env_vars.count("FILEENGINE_ERASURE_PARTICIPANTS")) config.erasure_participants = env_vars.at("FILEENGINE_ERASURE_PARTICIPANTS");
     if (env_vars.count("FILEENGINE_SERVICE_TOKEN_PEPPER")) config.service_token_pepper = env_vars.at("FILEENGINE_SERVICE_TOKEN_PEPPER");
     if (env_vars.count("FILEENGINE_SERVICE_TOKEN_PREVIOUS_PEPPER")) config.service_token_previous_pepper = env_vars.at("FILEENGINE_SERVICE_TOKEN_PREVIOUS_PEPPER");
-    if (env_vars.count("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION")) config.service_token_pepper_version = std::stoi(env_vars.at("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION"));
-    if (env_vars.count("FILEENGINE_SERVICE_MAP_CACHE_TTL")) config.service_map_cache_ttl_seconds = std::stoi(env_vars.at("FILEENGINE_SERVICE_MAP_CACHE_TTL"));
+    if (env_vars.count("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION")) config.service_token_pepper_version = cfg_int("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION", env_vars.at("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION"));
+    if (env_vars.count("FILEENGINE_SERVICE_MAP_CACHE_TTL")) config.service_map_cache_ttl_seconds = cfg_int("FILEENGINE_SERVICE_MAP_CACHE_TTL", env_vars.at("FILEENGINE_SERVICE_MAP_CACHE_TTL"));
     if (env_vars.count("FILEENGINE_BOOTSTRAP_SOCKET")) config.bootstrap_socket_path = env_vars.at("FILEENGINE_BOOTSTRAP_SOCKET");
     if (env_vars.count("FILEENGINE_LOG_TO_FILE")) config.log_to_file = (env_vars.at("FILEENGINE_LOG_TO_FILE") == "true");
-    if (env_vars.count("FILEENGINE_LOG_ROTATION_SIZE_MB")) config.log_rotation_size_mb = std::stoul(env_vars.at("FILEENGINE_LOG_ROTATION_SIZE_MB"));
-    if (env_vars.count("FILEENGINE_LOG_RETENTION_DAYS")) config.log_retention_days = std::stoi(env_vars.at("FILEENGINE_LOG_RETENTION_DAYS"));
+    if (env_vars.count("FILEENGINE_LOG_ROTATION_SIZE_MB")) config.log_rotation_size_mb = cfg_size("FILEENGINE_LOG_ROTATION_SIZE_MB", env_vars.at("FILEENGINE_LOG_ROTATION_SIZE_MB"));
+    if (env_vars.count("FILEENGINE_LOG_RETENTION_DAYS")) config.log_retention_days = cfg_int("FILEENGINE_LOG_RETENTION_DAYS", env_vars.at("FILEENGINE_LOG_RETENTION_DAYS"));
 
     // Event queueing (optional). Redis connection uses the REDDIS_* keys.
     apply_events_config(env_vars, config);
@@ -290,7 +391,7 @@ Config ConfigLoader::load_from_env() {
     if (!env_value.empty()) config.db_host = env_value;
 
     env_value = get_env_var("FILEENGINE_PG_PORT", "");
-    if (!env_value.empty()) config.db_port = std::stoi(env_value);
+    if (!env_value.empty()) config.db_port = cfg_int("FILEENGINE_PG_PORT", env_value);
 
     env_value = get_env_var("FILEENGINE_PG_DATABASE", "");
     if (!env_value.empty()) config.db_name = env_value;
@@ -315,7 +416,7 @@ Config ConfigLoader::load_from_env() {
         (env_value == "true" || env_value == "TRUE" || env_value == "1");
 
     env_value = get_env_var("FILEENGINE_STORAGE_WRITE_FORMAT", "");
-    if (!env_value.empty()) config.storage_write_format = std::atoi(env_value.c_str());
+    if (!env_value.empty()) config.storage_write_format = cfg_int("FILEENGINE_STORAGE_WRITE_FORMAT", env_value);
 
     env_value = get_env_var("AT_REST_KEY", "");
     if (!env_value.empty()) config.encryption_key = env_value;
@@ -339,10 +440,10 @@ Config ConfigLoader::load_from_env() {
     if (!env_value.empty()) config.s3_path_style = (env_value == "true" || env_value == "TRUE" || env_value == "1");
 
     env_value = get_env_var("FILEENGINE_CACHE_THRESHOLD", "");
-    if (!env_value.empty()) config.cache_threshold = std::stod(env_value);
+    if (!env_value.empty()) config.cache_threshold = cfg_fraction("FILEENGINE_CACHE_THRESHOLD", env_value);
 
     env_value = get_env_var("FILEENGINE_MAX_CACHE_SIZE_MB", "");
-    if (!env_value.empty()) config.max_cache_size_mb = std::stoul(env_value);
+    if (!env_value.empty()) config.max_cache_size_mb = cfg_size("FILEENGINE_MAX_CACHE_SIZE_MB", env_value);
 
     env_value = get_env_var("FILEENGINE_MULTI_TENANT_ENABLED", "");
     if (!env_value.empty()) config.multi_tenant_enabled = (env_value == "true" || env_value == "1");
@@ -352,10 +453,10 @@ Config ConfigLoader::load_from_env() {
     if (!env_value.empty()) config.server_address = env_value;
 
     env_value = get_env_var("FILEENGINE_GRPC_PORT", "");
-    if (!env_value.empty()) config.server_port = std::stoi(env_value);
+    if (!env_value.empty()) config.server_port = cfg_int("FILEENGINE_GRPC_PORT", env_value);
 
     env_value = get_env_var("FILEENGINE_HTTP_THREAD_POOL", "");
-    if (!env_value.empty()) config.thread_pool_size = std::stoi(env_value);
+    if (!env_value.empty()) config.thread_pool_size = cfg_int("FILEENGINE_HTTP_THREAD_POOL", env_value);
 
     // Security configuration
     env_value = get_env_var("FILEENGINE_ROOT_USER", "");
@@ -372,7 +473,7 @@ Config ConfigLoader::load_from_env() {
     env_value = get_env_var("FILEENGINE_HTTP_METRICS_ALLOW_IPS", "");
     if (!env_value.empty()) config.http_metrics_allow_ips = env_value;
     env_value = get_env_var("FILEENGINE_HTTP_METRICS_PORT", "");
-    if (!env_value.empty()) config.http_metrics_port = std::stoi(env_value);
+    if (!env_value.empty()) config.http_metrics_port = cfg_int("FILEENGINE_HTTP_METRICS_PORT", env_value);
     env_value = get_env_var("FILEENGINE_METRICS_TENANT_LABEL", "");
     if (!env_value.empty()) config.metrics_tenant_label = (env_value == "true" || env_value == "1");
 
@@ -381,7 +482,7 @@ Config ConfigLoader::load_from_env() {
     if (!env_value.empty()) config.sync_enabled = (env_value == "true" || env_value == "minio" || env_value == "s3");
 
     env_value = get_env_var("FILEENGINE_S3_RETRY_SECONDS", "");
-    if (!env_value.empty()) config.sync_retry_seconds = std::stoi(env_value);
+    if (!env_value.empty()) config.sync_retry_seconds = cfg_int("FILEENGINE_S3_RETRY_SECONDS", env_value);
 
     env_value = get_env_var("FILEENGINE_S3_SYNC_ON_STARTUP", "");
     if (!env_value.empty()) config.sync_on_startup = (env_value == "true");
@@ -423,9 +524,9 @@ Config ConfigLoader::load_from_env() {
     env_value = get_env_var("FILEENGINE_SERVICE_TOKEN_PREVIOUS_PEPPER", "");
     if (!env_value.empty()) config.service_token_previous_pepper = env_value;
     env_value = get_env_var("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION", "");
-    if (!env_value.empty()) config.service_token_pepper_version = std::stoi(env_value);
+    if (!env_value.empty()) config.service_token_pepper_version = cfg_int("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION", env_value);
     env_value = get_env_var("FILEENGINE_SERVICE_MAP_CACHE_TTL", "");
-    if (!env_value.empty()) config.service_map_cache_ttl_seconds = std::stoi(env_value);
+    if (!env_value.empty()) config.service_map_cache_ttl_seconds = cfg_int("FILEENGINE_SERVICE_MAP_CACHE_TTL", env_value);
     env_value = get_env_var("FILEENGINE_BOOTSTRAP_SOCKET", "");
     if (!env_value.empty()) config.bootstrap_socket_path = env_value;
 
@@ -433,10 +534,10 @@ Config ConfigLoader::load_from_env() {
     if (!env_value.empty()) config.log_to_file = (env_value == "true");
 
     env_value = get_env_var("FILEENGINE_LOG_ROTATION_SIZE_MB", "");
-    if (!env_value.empty()) config.log_rotation_size_mb = std::stoul(env_value);
+    if (!env_value.empty()) config.log_rotation_size_mb = cfg_size("FILEENGINE_LOG_ROTATION_SIZE_MB", env_value);
 
     env_value = get_env_var("FILEENGINE_LOG_RETENTION_DAYS", "");
-    if (!env_value.empty()) config.log_retention_days = std::stoi(env_value);
+    if (!env_value.empty()) config.log_retention_days = cfg_int("FILEENGINE_LOG_RETENTION_DAYS", env_value);
 
     // Event queueing and the durable audit stream, from the process
     // environment. Collect the keys we care about into a map and reuse the
@@ -504,7 +605,7 @@ Config ConfigLoader::load_from_cmd_args(int argc, char* argv[]) {
         } else if (arg == "--db-host" && i + 1 < argc) {
             config.db_host = argv[++i];
         } else if (arg == "--db-port" && i + 1 < argc) {
-            config.db_port = std::stoi(argv[++i]);
+            config.db_port = cfg_int(arg, argv[++i]);
         } else if (arg == "--db-name" && i + 1 < argc) {
             config.db_name = argv[++i];
         } else if (arg == "--db-user" && i + 1 < argc) {
@@ -526,9 +627,9 @@ Config ConfigLoader::load_from_cmd_args(int argc, char* argv[]) {
         } else if (arg == "--listen-addr" && i + 1 < argc) {
             config.server_address = argv[++i];
         } else if (arg == "--listen-port" && i + 1 < argc) {
-            config.server_port = std::stoi(argv[++i]);
+            config.server_port = cfg_int(arg, argv[++i]);
         } else if (arg == "--thread-pool-size" && i + 1 < argc) {
-            config.thread_pool_size = std::stoi(argv[++i]);
+            config.thread_pool_size = cfg_int(arg, argv[++i]);
         }
     }
 
@@ -578,7 +679,7 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
     if (it != default_file_vars.end()) config.db_host = it->second;
 
     it = default_file_vars.find("FILEENGINE_PG_PORT");
-    if (it != default_file_vars.end()) config.db_port = std::stoi(it->second);
+    if (it != default_file_vars.end()) config.db_port = cfg_int(it->first, it->second);
 
     it = default_file_vars.find("FILEENGINE_PG_DATABASE");
     if (it != default_file_vars.end()) config.db_name = it->second;
@@ -604,7 +705,7 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
     if (it != default_file_vars.end()) config.storage_selective_compression = (it->second == "true" || it->second == "TRUE" || it->second == "1");
 
     it = default_file_vars.find("FILEENGINE_STORAGE_WRITE_FORMAT");
-    if (it != default_file_vars.end()) config.storage_write_format = std::atoi(it->second.c_str());
+    if (it != default_file_vars.end()) config.storage_write_format = cfg_int(it->first, it->second);
 
     it = default_file_vars.find("AT_REST_KEY");
     if (it != default_file_vars.end()) config.encryption_key = it->second;
@@ -630,10 +731,10 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
 
     // Cache configuration
     it = default_file_vars.find("FILEENGINE_CACHE_THRESHOLD");
-    if (it != default_file_vars.end()) config.cache_threshold = std::stod(it->second);
+    if (it != default_file_vars.end()) config.cache_threshold = cfg_fraction(it->first, it->second);
 
     it = default_file_vars.find("FILEENGINE_MAX_CACHE_SIZE_MB");
-    if (it != default_file_vars.end()) config.max_cache_size_mb = std::stoul(it->second);
+    if (it != default_file_vars.end()) config.max_cache_size_mb = cfg_size(it->first, it->second);
 
     it = default_file_vars.find("FILEENGINE_MULTI_TENANT_ENABLED");
     if (it != default_file_vars.end()) config.multi_tenant_enabled = (it->second == "true" || it->second == "1");
@@ -643,10 +744,10 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
     if (it != default_file_vars.end()) config.server_address = it->second;
 
     it = default_file_vars.find("FILEENGINE_GRPC_PORT");
-    if (it != default_file_vars.end()) config.server_port = std::stoi(it->second);
+    if (it != default_file_vars.end()) config.server_port = cfg_int(it->first, it->second);
 
     it = default_file_vars.find("FILEENGINE_HTTP_THREAD_POOL");
-    if (it != default_file_vars.end()) config.thread_pool_size = std::stoi(it->second);
+    if (it != default_file_vars.end()) config.thread_pool_size = cfg_int(it->first, it->second);
 
     // Security configuration
     it = default_file_vars.find("FILEENGINE_ROOT_USER");
@@ -663,7 +764,7 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
     it = default_file_vars.find("FILEENGINE_HTTP_METRICS_ALLOW_IPS");
     if (it != default_file_vars.end()) config.http_metrics_allow_ips = it->second;
     it = default_file_vars.find("FILEENGINE_HTTP_METRICS_PORT");
-    if (it != default_file_vars.end()) config.http_metrics_port = std::stoi(it->second);
+    if (it != default_file_vars.end()) config.http_metrics_port = cfg_int(it->first, it->second);
     it = default_file_vars.find("FILEENGINE_METRICS_TENANT_LABEL");
     if (it != default_file_vars.end()) config.metrics_tenant_label = (it->second == "true" || it->second == "1");
 
@@ -672,7 +773,7 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
     if (it != default_file_vars.end()) config.sync_enabled = (it->second == "true" || it->second == "minio" || it->second == "s3");
 
     it = default_file_vars.find("FILEENGINE_S3_RETRY_SECONDS");
-    if (it != default_file_vars.end()) config.sync_retry_seconds = std::stoi(it->second);
+    if (it != default_file_vars.end()) config.sync_retry_seconds = cfg_int(it->first, it->second);
 
     it = default_file_vars.find("FILEENGINE_S3_SYNC_ON_STARTUP");
     if (it != default_file_vars.end()) config.sync_on_startup = (it->second == "true");
@@ -695,12 +796,12 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
     if (default_file_vars.count("FILEENGINE_ERASURE_PARTICIPANTS")) config.erasure_participants = default_file_vars.at("FILEENGINE_ERASURE_PARTICIPANTS");
     if (default_file_vars.count("FILEENGINE_SERVICE_TOKEN_PEPPER")) config.service_token_pepper = default_file_vars.at("FILEENGINE_SERVICE_TOKEN_PEPPER");
     if (default_file_vars.count("FILEENGINE_SERVICE_TOKEN_PREVIOUS_PEPPER")) config.service_token_previous_pepper = default_file_vars.at("FILEENGINE_SERVICE_TOKEN_PREVIOUS_PEPPER");
-    if (default_file_vars.count("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION")) config.service_token_pepper_version = std::stoi(default_file_vars.at("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION"));
-    if (default_file_vars.count("FILEENGINE_SERVICE_MAP_CACHE_TTL")) config.service_map_cache_ttl_seconds = std::stoi(default_file_vars.at("FILEENGINE_SERVICE_MAP_CACHE_TTL"));
+    if (default_file_vars.count("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION")) config.service_token_pepper_version = cfg_int("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION", default_file_vars.at("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION"));
+    if (default_file_vars.count("FILEENGINE_SERVICE_MAP_CACHE_TTL")) config.service_map_cache_ttl_seconds = cfg_int("FILEENGINE_SERVICE_MAP_CACHE_TTL", default_file_vars.at("FILEENGINE_SERVICE_MAP_CACHE_TTL"));
     if (default_file_vars.count("FILEENGINE_BOOTSTRAP_SOCKET")) config.bootstrap_socket_path = default_file_vars.at("FILEENGINE_BOOTSTRAP_SOCKET");
     if (default_file_vars.count("FILEENGINE_LOG_TO_FILE")) config.log_to_file = (default_file_vars.at("FILEENGINE_LOG_TO_FILE") == "true");
-    if (default_file_vars.count("FILEENGINE_LOG_ROTATION_SIZE_MB")) config.log_rotation_size_mb = std::stoul(default_file_vars.at("FILEENGINE_LOG_ROTATION_SIZE_MB"));
-    if (default_file_vars.count("FILEENGINE_LOG_RETENTION_DAYS")) config.log_retention_days = std::stoi(default_file_vars.at("FILEENGINE_LOG_RETENTION_DAYS"));
+    if (default_file_vars.count("FILEENGINE_LOG_ROTATION_SIZE_MB")) config.log_rotation_size_mb = cfg_size("FILEENGINE_LOG_ROTATION_SIZE_MB", default_file_vars.at("FILEENGINE_LOG_ROTATION_SIZE_MB"));
+    if (default_file_vars.count("FILEENGINE_LOG_RETENTION_DAYS")) config.log_retention_days = cfg_int("FILEENGINE_LOG_RETENTION_DAYS", default_file_vars.at("FILEENGINE_LOG_RETENTION_DAYS"));
 
     // Event queueing (optional) from .env
     apply_events_config(default_file_vars, config);
@@ -725,7 +826,7 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
     if (it != cmdline_file_vars.end()) config.db_host = it->second;
 
     it = cmdline_file_vars.find("FILEENGINE_PG_PORT");
-    if (it != cmdline_file_vars.end()) config.db_port = std::stoi(it->second);
+    if (it != cmdline_file_vars.end()) config.db_port = cfg_int(it->first, it->second);
 
     it = cmdline_file_vars.find("FILEENGINE_PG_DATABASE");
     if (it != cmdline_file_vars.end()) config.db_name = it->second;
@@ -751,7 +852,7 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
     if (it != cmdline_file_vars.end()) config.storage_selective_compression = (it->second == "true" || it->second == "TRUE" || it->second == "1");
 
     it = cmdline_file_vars.find("FILEENGINE_STORAGE_WRITE_FORMAT");
-    if (it != cmdline_file_vars.end()) config.storage_write_format = std::atoi(it->second.c_str());
+    if (it != cmdline_file_vars.end()) config.storage_write_format = cfg_int(it->first, it->second);
 
     it = cmdline_file_vars.find("AT_REST_KEY");
     if (it != cmdline_file_vars.end()) config.encryption_key = it->second;
@@ -777,10 +878,10 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
 
     // Cache configuration
     it = cmdline_file_vars.find("FILEENGINE_CACHE_THRESHOLD");
-    if (it != cmdline_file_vars.end()) config.cache_threshold = std::stod(it->second);
+    if (it != cmdline_file_vars.end()) config.cache_threshold = cfg_fraction(it->first, it->second);
 
     it = cmdline_file_vars.find("FILEENGINE_MAX_CACHE_SIZE_MB");
-    if (it != cmdline_file_vars.end()) config.max_cache_size_mb = std::stoul(it->second);
+    if (it != cmdline_file_vars.end()) config.max_cache_size_mb = cfg_size(it->first, it->second);
 
     it = cmdline_file_vars.find("FILEENGINE_MULTI_TENANT_ENABLED");
     if (it != cmdline_file_vars.end()) config.multi_tenant_enabled = (it->second == "true" || it->second == "1");
@@ -790,10 +891,10 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
     if (it != cmdline_file_vars.end()) config.server_address = it->second;
 
     it = cmdline_file_vars.find("FILEENGINE_GRPC_PORT");
-    if (it != cmdline_file_vars.end()) config.server_port = std::stoi(it->second);
+    if (it != cmdline_file_vars.end()) config.server_port = cfg_int(it->first, it->second);
 
     it = cmdline_file_vars.find("FILEENGINE_HTTP_THREAD_POOL");
-    if (it != cmdline_file_vars.end()) config.thread_pool_size = std::stoi(it->second);
+    if (it != cmdline_file_vars.end()) config.thread_pool_size = cfg_int(it->first, it->second);
 
     // Security configuration
     it = cmdline_file_vars.find("FILEENGINE_ROOT_USER");
@@ -810,7 +911,7 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
     it = cmdline_file_vars.find("FILEENGINE_HTTP_METRICS_ALLOW_IPS");
     if (it != cmdline_file_vars.end()) config.http_metrics_allow_ips = it->second;
     it = cmdline_file_vars.find("FILEENGINE_HTTP_METRICS_PORT");
-    if (it != cmdline_file_vars.end()) config.http_metrics_port = std::stoi(it->second);
+    if (it != cmdline_file_vars.end()) config.http_metrics_port = cfg_int(it->first, it->second);
     it = cmdline_file_vars.find("FILEENGINE_METRICS_TENANT_LABEL");
     if (it != cmdline_file_vars.end()) config.metrics_tenant_label = (it->second == "true" || it->second == "1");
 
@@ -819,7 +920,7 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
     if (it != cmdline_file_vars.end()) config.sync_enabled = (it->second == "true" || it->second == "minio" || it->second == "s3");
 
     it = cmdline_file_vars.find("FILEENGINE_S3_RETRY_SECONDS");
-    if (it != cmdline_file_vars.end()) config.sync_retry_seconds = std::stoi(it->second);
+    if (it != cmdline_file_vars.end()) config.sync_retry_seconds = cfg_int(it->first, it->second);
 
     it = cmdline_file_vars.find("FILEENGINE_S3_SYNC_ON_STARTUP");
     if (it != cmdline_file_vars.end()) config.sync_on_startup = (it->second == "true");
@@ -841,12 +942,12 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
     if (cmdline_file_vars.count("FILEENGINE_SERVICE_AUTH_REQUIRED")) config.service_auth_required = (cmdline_file_vars.at("FILEENGINE_SERVICE_AUTH_REQUIRED") != "false");
     if (cmdline_file_vars.count("FILEENGINE_SERVICE_TOKEN_PEPPER")) config.service_token_pepper = cmdline_file_vars.at("FILEENGINE_SERVICE_TOKEN_PEPPER");
     if (cmdline_file_vars.count("FILEENGINE_SERVICE_TOKEN_PREVIOUS_PEPPER")) config.service_token_previous_pepper = cmdline_file_vars.at("FILEENGINE_SERVICE_TOKEN_PREVIOUS_PEPPER");
-    if (cmdline_file_vars.count("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION")) config.service_token_pepper_version = std::stoi(cmdline_file_vars.at("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION"));
-    if (cmdline_file_vars.count("FILEENGINE_SERVICE_MAP_CACHE_TTL")) config.service_map_cache_ttl_seconds = std::stoi(cmdline_file_vars.at("FILEENGINE_SERVICE_MAP_CACHE_TTL"));
+    if (cmdline_file_vars.count("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION")) config.service_token_pepper_version = cfg_int("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION", cmdline_file_vars.at("FILEENGINE_SERVICE_TOKEN_PEPPER_VERSION"));
+    if (cmdline_file_vars.count("FILEENGINE_SERVICE_MAP_CACHE_TTL")) config.service_map_cache_ttl_seconds = cfg_int("FILEENGINE_SERVICE_MAP_CACHE_TTL", cmdline_file_vars.at("FILEENGINE_SERVICE_MAP_CACHE_TTL"));
     if (cmdline_file_vars.count("FILEENGINE_BOOTSTRAP_SOCKET")) config.bootstrap_socket_path = cmdline_file_vars.at("FILEENGINE_BOOTSTRAP_SOCKET");
     if (cmdline_file_vars.count("FILEENGINE_LOG_TO_FILE")) config.log_to_file = (cmdline_file_vars.at("FILEENGINE_LOG_TO_FILE") == "true");
-    if (cmdline_file_vars.count("FILEENGINE_LOG_ROTATION_SIZE_MB")) config.log_rotation_size_mb = std::stoul(cmdline_file_vars.at("FILEENGINE_LOG_ROTATION_SIZE_MB"));
-    if (cmdline_file_vars.count("FILEENGINE_LOG_RETENTION_DAYS")) config.log_retention_days = std::stoi(cmdline_file_vars.at("FILEENGINE_LOG_RETENTION_DAYS"));
+    if (cmdline_file_vars.count("FILEENGINE_LOG_ROTATION_SIZE_MB")) config.log_rotation_size_mb = cfg_size("FILEENGINE_LOG_ROTATION_SIZE_MB", cmdline_file_vars.at("FILEENGINE_LOG_ROTATION_SIZE_MB"));
+    if (cmdline_file_vars.count("FILEENGINE_LOG_RETENTION_DAYS")) config.log_retention_days = cfg_int("FILEENGINE_LOG_RETENTION_DAYS", cmdline_file_vars.at("FILEENGINE_LOG_RETENTION_DAYS"));
 
     // Event queueing (optional) from the --config file
     apply_events_config(cmdline_file_vars, config);

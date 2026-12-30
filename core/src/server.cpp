@@ -70,7 +70,15 @@ int main(int argc, char** argv) {
     std::cout << "Starting FileEngine gRPC Server..." << std::endl;
 
     // Load configuration from environment or config file
-    fileengine::Config config = fileengine::ConfigLoader::load_config(argc, argv);
+    // A malformed numeric setting is refused with an error naming the key
+    // (TESTING_REPORT.md B4). Exit cleanly with it rather than terminate().
+    fileengine::Config config;
+    try {
+        config = fileengine::ConfigLoader::load_config(argc, argv);
+    } catch (const std::exception& e) {
+        std::cerr << "FileEngine: " << e.what() << std::endl;
+        return 1;
+    }
 
     // Initialize the logging system.
     //

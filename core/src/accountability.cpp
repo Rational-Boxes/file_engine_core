@@ -20,6 +20,7 @@
 #include "json.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <sstream>
 
 namespace fileengine {
@@ -82,6 +83,17 @@ std::string json_quote(const std::string& s) {
                 unsigned char cc = static_cast<unsigned char>(s[i + k]);
                 if ((cc & 0xC0) != 0x80) { ok = false; break; }
                 cp = (cp << 6) | (cc & 0x3Fu);
+            }
+            // Well-formed bytes can still spell something that is not a
+            // Unicode scalar value: an overlong form (C0 80 for U+0000), an
+            // encoded surrogate (ED A0 80), or a code point above U+10FFFF.
+            // Each used to come out as \u0000, a lone \ud800 or a malformed
+            // pair (TESTING_REPORT B3). They are invalid UTF-8, so each byte
+            // becomes U+FFFD, as Python's bytes.decode(errors="replace") does.
+            if (ok && ((len == 2 && cp < 0x80u) || (len == 3 && cp < 0x800u) ||
+                       (len == 4 && cp < 0x10000u) || (cp >= 0xD800u && cp <= 0xDFFFu) ||
+                       cp > 0x10FFFFu)) {
+                ok = false;
             }
             if (!ok) { cp = 0xFFFD; len = 1; }
         }
@@ -329,6 +341,14 @@ Result<AccountabilityDetail> detail_from_json(const std::string& text) {
         const auto& v = it.value();
         if (v.is_string())            detail.set(it.key(), v.get<std::string>());
         else if (v.is_boolean())      detail.set(it.key(), v.get<bool>());
+        else if (v.is_number_unsigned() &&
+                 v.get<std::uint64_t>() > static_cast<std::uint64_t>(INT64_MAX)) {
+            // Above INT64_MAX: get<int64_t>() would wrap it (2^64-1 -> -1), and a
+            // re-hash would attest a value the row does not hold. The core writes
+            // int64 only, so refuse rather than flatten (TESTING_REPORT B2).
+            return Result<AccountabilityDetail>::err("detail field '" + it.key() +
+                                                     "' is an integer outside int64");
+        }
         else if (v.is_number_integer()) detail.set(it.key(), v.get<std::int64_t>());
         else {
             return Result<AccountabilityDetail>::err("detail field '" + it.key() +
