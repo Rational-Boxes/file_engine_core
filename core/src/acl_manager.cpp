@@ -595,8 +595,12 @@ int AclManager::calculate_effective_permissions(const std::vector<ACLRule>& rule
     for (const auto& rule : rules) {
         int t = tier_of(rule);
         if (t < 0) continue;
-        if (rule.effect == AclEffect::DENY) deny[t] |= rule.permissions;
-        else allow[t] |= rule.permissions;
+        // Only an explicit ALLOW grants. Any other effect value — DENY, or a
+        // number that is neither (the enum has two values but the column is a
+        // bare INTEGER, so a manual insert or a corrupt row can hold 2, -1, ...)
+        // — is evaluated as DENY in its tier: fail closed, never open.
+        if (rule.effect == AclEffect::ALLOW) allow[t] |= rule.permissions;
+        else deny[t] |= rule.permissions;
     }
 
     int result = 0;
@@ -661,7 +665,12 @@ bool AclManager::ancestors_readable(const std::string& resource_uid,
     std::string current = resource_uid;
 
     while (true) {
-        auto file = db_->get_file_by_uid(current, tenant);
+        // include_deleted: the resource itself may be soft-deleted (UNDELETE,
+        // VIEW_VERSIONS on a trashed file). The plain lookup hides deleted rows,
+        // so the walk used to stop at the resource and skip every ancestor — a
+        // DENY READ on the folder did not cover a deleted file inside it.
+        // Deleted ANCESTORS never get here: has_deleted_ancestor refused above.
+        auto file = db_->get_file_by_uid_include_deleted(current, tenant);
         // No file record (bare resource / unit-test fixture) — nothing above it
         // to traverse; treat as root-level and therefore reachable.
         if (!file.success || !file.value.has_value()) {

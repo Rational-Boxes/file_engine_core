@@ -760,7 +760,10 @@ Error Reader::read_range(uint64_t offset, uint64_t length, const Emit& emit) con
     if (offset > total || (offset == total && total > 0)) {
         return err(Status::RangeNotSatisfiable, "offset beyond end of file");
     }
-    if (length == 0 || offset + length > total) length = total - offset;
+    // `length > total - offset`, not `offset + length > total`: the sum wraps
+    // for a length near UINT64_MAX and skipped the clamp (TESTING_REPORT B1).
+    // offset <= total here, so the subtraction cannot.
+    if (length == 0 || length > total - offset) length = total - offset;
     if (length == 0) return ok();
 
     const uint32_t bs = impl_->header.block_size;

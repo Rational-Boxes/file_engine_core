@@ -4836,6 +4836,28 @@ Result<void> Database::create_tenant_schema(const std::string& tenant,
     if (PQresultStatus(res) != PGRES_COMMAND_OK) { PQclear(res); }
     else { PQclear(res); }
 
+    // effect is a two-valued enum (0 = ALLOW, 1 = DENY) stored as a bare
+    // INTEGER. Refuse any other value at write time. NOT VALID: the constraint
+    // applies to new and updated rows only, so an existing stray row can never
+    // make schema setup (and therefore startup) fail; the evaluator already
+    // treats such a row as DENY. Looked up first so a restart does not take the
+    // ALTER TABLE lock once the constraint exists; duplicate_object covers two
+    // processes racing to add it. Failure is non-fatal, like the other
+    // constraint migrations here.
+    std::string add_effect_check =
+        "DO $$ BEGIN "
+        "  IF NOT EXISTS (SELECT 1 FROM pg_constraint "
+        "                  WHERE conrelid = ('\"" + escaped_schema + "\".acls')::regclass "
+        "                    AND conname = 'acls_effect_valid') THEN "
+        "    ALTER TABLE \"" + escaped_schema + "\".acls "
+        "    ADD CONSTRAINT acls_effect_valid CHECK (effect IN (0, 1)) NOT VALID; "
+        "  END IF; "
+        "EXCEPTION WHEN duplicate_object THEN NULL; "
+        "END $$;";
+    res = PQexec(pg_conn, add_effect_check.c_str());
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) { PQclear(res); }
+    else { PQclear(res); }
+
     // Audit table records every grant and revoke. permissions_before and
     // permissions_after are the masks on the acls row immediately before and
     // after the operation (after = 0 means the row was deleted).

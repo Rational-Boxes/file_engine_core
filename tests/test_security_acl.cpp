@@ -727,7 +727,7 @@ bool bit_allowed(const std::vector<IDatabase::AclEntry>& rules, unsigned bit, co
             if (!rule_matches_tier(e, user, roles, claims, tier) || tier != want_tier) continue;
             if ((static_cast<unsigned>(e.permissions) & mask) == 0) continue;
             any = true;
-            (e.effect == 1 ? deny : allow) = true;
+            (e.effect == 0 ? allow : deny) = true;   // only ALLOW grants; unknown = DENY
         }
         if (any) return allow && !deny;
     }
@@ -798,7 +798,8 @@ void test_fuzz_check_permission_matches_oracle() {
                             : e.type == 1 ? pick(r, roles_pool)
                             : e.type == 3 ? std::string("everyone") : pick(r, users);
                 e.permissions = random_mask(r);
-                e.effect = static_cast<int>(r() % 2);
+                static const int effects[] = {0, 1, 0, 1, 0, 1, 2, -1};  // incl. unknown values (B5)
+                e.effect = effects[r() % (sizeof effects / sizeof effects[0])];
                 rules[node].push_back(e);
             }
         }
@@ -846,57 +847,60 @@ void test_fuzz_check_permission_matches_oracle() {
     CHECK(fuzz::g_fuzz_failures == 0, "check_permission agrees with the documented-rules oracle (see FUZZ FAIL lines)");
 }
 
-// ---------------------------------------------------------------------------
-// KNOWN BUG MODES (run with an argument; registered with PASS_REGULAR_EXPRESSION
-// "[BUG]" so a fix flips them). See TESTING_REPORT.md.
-// ---------------------------------------------------------------------------
-// An ACL row whose `effect` is neither 0 nor 1 (the column has no CHECK) is
-// evaluated as ALLOW. GROUP rows were made to match nobody precisely so that a
-// stray/corrupt row "grants/denies no one rather than everyone"; an unknown
-// effect should fail closed the same way.
-int known_bug_unknown_effect_fails_open() {
-    auto db = std::make_shared<MockDatabase>();
-    db->add_node("F", "", false);
-    AclManager acl(db);
-    acl.set_default_read(false);
-    db->add_acl("F", "mallory", 0 /*USER*/, P_WRITE | P_READ, "", kTestCtx, 2 /* not ALLOW, not DENY */);
-    const bool granted = can(acl, "F", "mallory", {}, P_WRITE);
-    std::cout << (granted ? "  [BUG]  " : "  [ok]   ")
-              << "an ACL row with effect=2 grants nothing (got WRITE=" << granted << ")\n";
-    return granted ? 1 : 0;
+// B5 (TESTING_REPORT.md, fixed on fix/hardening-findings): an ACL row whose
+// `effect` is neither 0 (ALLOW) nor 1 (DENY) used to be evaluated as ALLOW.
+// Only an explicit ALLOW grants; any other value is a DENY in its tier, so a
+// stray or corrupt row fails closed (the schema now also refuses new ones with
+// CHECK acls_effect_valid ... NOT VALID).
+void test_unknown_effect_fails_closed() {
+    std::cout << "test_unknown_effect_fails_closed\n";
+    for (int effect : {2, -1, 7, 0x7fffffff, static_cast<int>(0x80000000u)}) {
+        auto db = std::make_shared<MockDatabase>();
+        db->add_node("F", "", false);
+        AclManager acl(db);
+        acl.set_default_read(false);
+        db->add_acl("F", "mallory", 0 /*USER*/, P_WRITE | P_READ, "", kTestCtx, effect);
+        CHECK(!can(acl, "F", "mallory", {}, P_WRITE),
+              "an ACL row with effect=" + std::to_string(effect) + " grants nothing");
+        // It is a DENY in the USER tier: it also beats a less specific ALLOW,
+        // and blocks the read-by-default fall-through.
+        db->add_acl("F", "everyone", 3 /*OTHER*/, P_READ, "", kTestCtx, 0);
+        CHECK(!can(acl, "F", "mallory", {}, P_READ), "an unknown-effect USER row overrides an OTHER ALLOW");
+        acl.set_default_read(true);
+        CHECK(!can(acl, "F", "mallory", {}, P_READ), "an unknown-effect row is not undone by read-by-default");
+        CHECK(can(acl, "F", "bob", {}, P_READ), "an unknown-effect row for mallory does not touch bob");
+    }
 }
 
-// check_permission on a SOFT-DELETED resource skips parent traversal:
-// ancestors_readable() walks with get_file_by_uid(), which hides deleted rows,
-// so the walk finds "no record" at the resource itself and returns reachable
-// without checking a single ancestor. A user DENIED READ on the folder can
-// still be authorized (e.g. UNDELETE / VIEW_VERSIONS) on a deleted file inside
-// it. Suspected rather than certain: callers may enforce traversal another
-// way for deleted items — confirm before fixing.
-int known_bug_deleted_resource_skips_traversal() {
+// B6 (fixed): check_permission on a SOFT-DELETED resource used to skip parent
+// traversal, because ancestors_readable walked with get_file_by_uid(), which
+// hides deleted rows. The documented rule (fileengine-acl-defaults: "a DENY
+// READ on a folder hides its whole subtree"; SECURITY_REVIEW_2026-07: "parent
+// traversal ... fails closed") has no exception for deleted items, so a user
+// DENIED READ on the folder may not UNDELETE / VIEW_VERSIONS a file inside it.
+void test_deleted_resource_keeps_traversal() {
+    std::cout << "test_deleted_resource_keeps_traversal\n";
     auto db = std::make_shared<MockDatabase>();
     db->add_node("D", "", true);
     db->add_node("F", "D", false);
     AclManager acl(db);
     db->add_acl("D", "alice", 0 /*USER*/, P_READ, "", kTestCtx, 1 /*DENY*/);
-    db->add_acl("F", "alice", 0 /*USER*/, P_READ | P_UNDEL, "", kTestCtx, 0);
-    const bool live = can(acl, "F", "alice", {}, P_UNDEL);
+    db->add_acl("F", "alice", 0 /*USER*/, P_READ | P_UNDEL | P_VIEWV, "", kTestCtx, 0);
+    db->add_acl("F", "bob", 0 /*USER*/, P_READ | P_UNDEL, "", kTestCtx, 0);
+    CHECK(!can(acl, "F", "alice", {}, P_UNDEL), "live file under a DENY-READ folder is refused");
     db->tree_["F"].deleted = true;
-    const bool deleted = can(acl, "F", "alice", {}, P_UNDEL);
-    std::cout << "  [ok]   live file under a DENY-READ folder is refused: " << !live << "\n";
-    std::cout << (deleted ? "  [BUG]  " : "  [ok]   ")
-              << "a DELETED file under a DENY-READ folder is refused too (got " << deleted << ")\n";
-    return (deleted || live) ? 1 : 0;
+    CHECK(!can(acl, "F", "alice", {}, P_UNDEL), "a DELETED file under a DENY-READ folder is refused too");
+    CHECK(!can(acl, "F", "alice", {}, P_VIEWV), "... for VIEW_VERSIONS as well");
+    CHECK(can(acl, "F", "bob", {}, P_UNDEL), "a user who can read the folder may still undelete the file");
+    // A deleted folder still hides its subtree (unchanged).
+    db->tree_["F"].deleted = false;
+    db->tree_["D"].deleted = true;
+    CHECK(!can(acl, "F", "bob", {}, P_UNDEL), "a file under a deleted folder stays hidden");
 }
 
 int main(int argc, char** argv) {
-    if (argc > 1) {
-        const std::string mode = argv[1];
-        if (mode == "--known-bug-unknown-effect") return known_bug_unknown_effect_fails_open();
-        if (mode == "--known-bug-deleted-traversal") return known_bug_deleted_resource_skips_traversal();
-        std::cerr << "unknown mode " << mode << "\n";
-        return 2;
-    }
+    (void)argc;
+    (void)argv;
     std::cout << "=== AclManager security semantics ===\n";
     test_write_does_not_imply_destructive();
     test_write_does_not_imply_manage_acl();
@@ -918,6 +922,8 @@ int main(int argc, char** argv) {
     test_erasure_admin_effective_set_matches_the_check();
     test_tenant_admin_boundary_is_per_manager();
     test_group_type_matches_nobody();
+    test_unknown_effect_fails_closed();
+    test_deleted_resource_keeps_traversal();
     test_no_bypass_but_system_admin_grants_undefined_bits();
     test_fuzz_check_permission_matches_oracle();
     std::cout << "\nAll " << g_checks << " checks passed.\n";
