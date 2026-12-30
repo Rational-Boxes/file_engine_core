@@ -169,7 +169,8 @@ own tenant schemas also showed the constraint after `create_tenant_schema`.
 `copy_restore`, `version_id_clash`, `accountability`, `acl_subtree`, `tenant_storage`, `service_bootstrap_e2e`,
 `pool_lifecycle`, `multipart_abort_integration` and `test_s3_integration`. The skips:
 `thread_lifecycle_stress` and `load_stress` need the running FileEngine stack, which was not started per the brief.
-`service_bootstrap_live_tests` skipped by its own precondition. Its e2e sibling passed.
+`service_bootstrap_live_tests` refuses the shared `fileengine` database because it empties the global credential
+tables. That is correct here, since other suites rely on those tables. It needs a throwaway `FILEENGINE_PG_DATABASE`. Its e2e sibling passed.
 Fuzz: default seed, plus `FUZZ_ITERATIONS=1000` with `FUZZ_SEED=7` and `FUZZ_SEED=424242`, all clean for
 `fuzz_parsers_tests`, `test_security_acl`, `test_cli_directory_rules` and `test_config_precedence`.
 The shell suites (`test_permissions.sh` and others) still need a running core and were not run.
