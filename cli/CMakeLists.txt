@@ -91,7 +91,10 @@ if(BUILD_STATIC_CLI)
     # run on a host that has none of that. The static CLI is a portable client;
     # issuing credentials is an on-host administrative act, done where the core
     # and its pepper already are.
-    add_executable(fileengine_cli_static src/fileengine_cli.cpp src/cli_token.cpp)
+    # cli_directory.cpp IS built: the CLI's role commands read membership from
+    # the directory, and the static CLI links libldap dynamically, like libpq.
+    add_executable(fileengine_cli_static src/fileengine_cli.cpp src/cli_token.cpp
+        src/cli_directory.cpp)
     target_compile_definitions(fileengine_cli_static PRIVATE FILEENGINE_CLI_NO_SERVICE_ADMIN)
 
     target_include_directories(fileengine_cli_static PUBLIC
@@ -101,6 +104,7 @@ if(BUILD_STATIC_CLI)
         ${CMAKE_CURRENT_BINARY_DIR}/../core/generated/fileengine
         ${PROTOBUF_INCLUDE_DIRS}
         ${GRPCPP_INCLUDE_DIRS}
+        ${LDAP_INCLUDE_DIRS}
     )
 
     target_link_options(fileengine_cli_static PRIVATE
@@ -116,6 +120,7 @@ if(BUILD_STATIC_CLI)
         Threads::Threads
         ${CMAKE_DL_LIBS}
         ${LIBPQ_LIBRARIES}
+        ${LDAP_LIBRARIES}
         pthread
     )
 
