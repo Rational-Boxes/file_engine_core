@@ -334,6 +334,11 @@ int main(int argc, char** argv) {
     // Create gRPC service
     std::cout << "Initializing gRPC service..." << std::endl;
     fileengine::GRPCFileService service(filesystem, tenant_manager, acl_manager, std::move(storage_tracker), audit_sink, config.audit_access_mode, config.audit_hidden_children);
+    service.set_role_table_writes(config.role_table_writes);
+    if (config.role_table_writes) {
+        SERVER_LOG_WARN("Server", "FILEENGINE_ROLE_TABLE_WRITES is on: the role write RPCs change the "
+                                  "core role table (directory-less test deployments only)");
+    }
 
     std::string server_address = config.server_address + ":" + std::to_string(config.server_port);
     std::cout << "Attempting to bind gRPC server to " << server_address << std::endl;

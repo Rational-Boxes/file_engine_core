@@ -184,6 +184,7 @@ static void apply_events_config(const std::map<std::string, std::string>& vars, 
     if (auto v = get("FILEENGINE_AUDIT_WAL_PATH")) config.audit_wal_path = *v;
     if (auto v = get("FILEENGINE_AUDIT_ACCESS_MODE")) config.audit_access_mode = *v;
     if (auto v = get("FILEENGINE_AUDIT_HIDDEN_CHILDREN")) config.audit_hidden_children = (*v == "true" || *v == "1");
+    if (auto v = get("FILEENGINE_ROLE_TABLE_WRITES")) config.role_table_writes = (*v == "true" || *v == "1");
 }
 
 std::map<std::string, std::string> ConfigLoader::parse_env_file(const std::string& filepath) {
@@ -567,7 +568,8 @@ Config ConfigLoader::load_from_env() {
                                 "FILEENGINE_AUDIT_ENABLED", "FILEENGINE_AUDIT_STREAM",
                                 "FILEENGINE_AUDIT_STREAM_MAXLEN", "FILEENGINE_AUDIT_WAL_PATH",
                                 "FILEENGINE_AUDIT_ACCESS_MODE",
-                                "FILEENGINE_AUDIT_HIDDEN_CHILDREN"}) {
+                                "FILEENGINE_AUDIT_HIDDEN_CHILDREN",
+                                "FILEENGINE_ROLE_TABLE_WRITES"}) {
             const char* v = std::getenv(key);
             if (v && *v) ev[key] = v;
         }
@@ -1045,6 +1047,7 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
     if (env_has("FILEENGINE_AUDIT_WAL_PATH")) config.audit_wal_path = env_config.audit_wal_path;
     if (env_has("FILEENGINE_AUDIT_ACCESS_MODE")) config.audit_access_mode = env_config.audit_access_mode;
     if (env_has("FILEENGINE_AUDIT_HIDDEN_CHILDREN")) config.audit_hidden_children = env_config.audit_hidden_children;
+    if (env_has("FILEENGINE_ROLE_TABLE_WRITES")) config.role_table_writes = env_config.role_table_writes;
     // Without this line the value is read by load_from_env() and then dropped:
     // the merge below is field-by-field, so a key added to the loader and not to
     // the merge is silently lost. That is how erasure ran with no participants

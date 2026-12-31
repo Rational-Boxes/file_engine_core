@@ -113,6 +113,21 @@ int main() {
           "the environment can turn a flag back ON, not just off");
     unsetenv("FILEENGINE_S3_SYNC_SUPPORT");
 
+    // --- FILEENGINE_ROLE_TABLE_WRITES: off unless asked for ---------------
+    // Off, the role write RPCs refuse (membership lives in the directory). It
+    // takes three edits to wire a key here; miss one and it is silently ignored.
+    write_env(dir, "");
+    unsetenv("FILEENGINE_ROLE_TABLE_WRITES");
+    check(!load_in(dir).role_table_writes, "role-table writes are OFF by default");
+    setenv("FILEENGINE_ROLE_TABLE_WRITES", "true", 1);
+    check(load_in(dir).role_table_writes, "the environment can turn role-table writes on");
+    unsetenv("FILEENGINE_ROLE_TABLE_WRITES");
+    write_env(dir, "FILEENGINE_ROLE_TABLE_WRITES=true\n");
+    check(load_in(dir).role_table_writes, ".env can turn role-table writes on");
+    setenv("FILEENGINE_ROLE_TABLE_WRITES", "false", 1);
+    check(!load_in(dir).role_table_writes, "the environment can turn them back off over .env");
+    unsetenv("FILEENGINE_ROLE_TABLE_WRITES");
+
     // --- a string whose value equals its default -------------------------
     write_env(dir, "FILEENGINE_S3_REGION=eu-west-2\n");
     setenv("FILEENGINE_S3_REGION", "us-east-1", 1);   // the built-in default
