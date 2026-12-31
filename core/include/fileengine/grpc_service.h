@@ -19,6 +19,7 @@
 #include "fileengine/tenant_name.h"
 #include <grpcpp/grpcpp.h>
 #include <atomic>
+#include <functional>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -174,6 +175,10 @@ public:
                                 const fileengine_rpc::GetResourceAclsRequest* request,
                                 fileengine_rpc::GetResourceAclsResponse* response) override;
 
+    // Refuse (false, the default) or allow the role write RPCs to change the
+    // core's role table. Only a directory-less test deployment turns it on.
+    void set_role_table_writes(bool on) { role_table_writes_ = on; }
+
     // Role management operations
     grpc::Status CreateRole(grpc::ServerContext* context,
                            const fileengine_rpc::CreateRoleRequest* request,
@@ -312,6 +317,20 @@ private:
     // mutate logs: the conversion service's thumbnail/preview churn is noise, not a
     // security signal. Set FILEENGINE_AUDIT_HIDDEN_CHILDREN=true to record them.
     bool audit_hidden_children_ = false;
+
+    // FILEENGINE_ROLE_TABLE_WRITES (default false): whether the role write RPCs
+    // may change this table. Off, they refuse: membership lives in the
+    // directory. See role_table_write in grpc_service.cpp.
+    bool role_table_writes_ = false;
+    static constexpr const char* kRoleWritesInDirectory =
+        "role membership is managed in the directory: use ldap_manager's "
+        "/v1/admin/roles API (or the bridge's /v1/roles routes)";
+    grpc::Status role_table_write(
+        const char* rpc, const fileengine_rpc::AuthenticationContext& auth_context,
+        const std::function<Result<void>(RoleManager&, const std::string& tenant,
+                                         const AccountabilityContext&)>& op,
+        const std::function<void(const std::string& tenant, const std::string& actor)>& on_success,
+        bool* success, std::string* error);
 
     // The client IP forwarded by the bridge for THIS request (thread-local, since
     // gRPC dispatches each call on its own thread). Set by get_tenant_from_auth_context

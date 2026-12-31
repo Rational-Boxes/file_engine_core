@@ -212,6 +212,10 @@ struct Config {
     // preview writes — and reads of them — are pure noise for a security log. Set
     // true when a future feature stores user-supplied hidden sidecars worth auditing.
     bool        audit_hidden_children = false;
+    // FILEENGINE_ROLE_TABLE_WRITES: let the role write RPCs change the core's
+    // role table. Off by default: membership lives in the directory, and with it
+    // off those RPCs refuse rather than answer success for a change nothing reads.
+    bool        role_table_writes = false;
 };
 
 class ConfigLoader {

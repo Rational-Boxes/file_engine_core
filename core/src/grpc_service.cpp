@@ -2822,174 +2822,119 @@ grpc::Status GRPCFileService::TriggerSync(grpc::ServerContext* /*context*/,
                         "TriggerSync is retired: object-store sync runs automatically");
 }
 
-// Role management implementations
-grpc::Status GRPCFileService::CreateRole(grpc::ServerContext* context,
-                                       const fileengine_rpc::CreateRoleRequest* request,
-                                       fileengine_rpc::CreateRoleResponse* response) {
+// Role management.
+//
+// Role membership lives in the directory (LDAP), written by ldap_manager and
+// read by every door per request; nothing reads this table's membership back
+// (AclManager unions it with the request's roles, and it is empty). So the four
+// write RPCs used to answer success for a change that never took effect. They
+// now refuse with FAILED_PRECONDITION unless FILEENGINE_ROLE_TABLE_WRITES is
+// set, which only a directory-less test deployment should do: there the table
+// IS the role source, and the writes keep their accountability records and
+// role.* events.
+grpc::Status GRPCFileService::role_table_write(
+        const char* rpc, const fileengine_rpc::AuthenticationContext& auth_context,
+        const std::function<Result<void>(RoleManager&, const std::string& tenant,
+                                         const AccountabilityContext&)>& op,
+        const std::function<void(const std::string& tenant, const std::string& actor)>& on_success,
+        bool* success, std::string* error) {
     // Service authentication + capability gating. The interceptor made the
     // decision in one place; this returns it. See CallerContext::verdict —
     // a gRPC server interceptor cannot reject the RPC itself.
     if (auto denied = service_auth_guard(); !denied.ok()) return denied;
 
-    SERVER_LOG_DEBUG("GRPCService", "CreateRole called for role: " + request->role());
+    *success = false;
+    if (!role_table_writes_) {
+        *error = kRoleWritesInDirectory;
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, kRoleWritesInDirectory);
+    }
 
-    auto auth_context = request->auth();
-    std::string tenant = get_tenant_from_auth_context(auth_context);
-    std::string user = get_user_from_auth_context(auth_context);
-    std::vector<std::string> roles = get_roles_from_auth_context(auth_context);
-
-    // Check if user has admin privileges to create roles
-    // For now, we'll allow any authenticated user to create roles
-    // In a real implementation, you'd check for admin privileges
-
-    // Get the database from the tenant manager
+    const std::string tenant = get_tenant_from_auth_context(auth_context);
     auto tenant_context = tenant_manager_->get_tenant_context(tenant);
     if (!tenant_context || !tenant_context->db) {
-        response->set_success(false);
-        response->set_error("Tenant context not found or database unavailable");
-        SERVER_LOG_ERROR("GRPCService", "CreateRole failed: Tenant context not found for tenant: " + tenant);
+        *error = "Tenant context not found or database unavailable";
+        SERVER_LOG_ERROR("GRPCService", std::string(rpc) + " failed: tenant context not found for tenant: " + tenant);
         return grpc::Status::OK;
     }
 
-    auto role_manager = std::make_shared<RoleManager>(tenant_context->db);
-    auto result = role_manager->create_role(request->role(), tenant,
-                                            accountability_ctx(auth_context));
-
-    response->set_success(result.success);
+    RoleManager role_manager(tenant_context->db);
+    auto result = op(role_manager, tenant, accountability_ctx(auth_context));
+    *success = result.success;
     if (!result.success) {
-        response->set_error(result.error);
-        SERVER_LOG_ERROR("GRPCService", "CreateRole failed for role: " + request->role() + " with error: " + result.error);
-    } else {
-        SERVER_LOG_INFO("GRPCService", "CreateRole successful for role: " + request->role());
+        *error = result.error;
+        SERVER_LOG_ERROR("GRPCService", std::string(rpc) + " failed: " + result.error);
+    } else if (on_success) {
+        on_success(tenant, get_user_from_auth_context(auth_context));
     }
-
     return grpc::Status::OK;
 }
 
-grpc::Status GRPCFileService::DeleteRole(grpc::ServerContext* context,
-                                       const fileengine_rpc::DeleteRoleRequest* request,
-                                       fileengine_rpc::DeleteRoleResponse* response) {
-    // Service authentication + capability gating. The interceptor made the
-    // decision in one place; this returns it. See CallerContext::verdict —
-    // a gRPC server interceptor cannot reject the RPC itself.
-    if (auto denied = service_auth_guard(); !denied.ok()) return denied;
+// Write a role_table_write outcome into any of the four response types.
+template <typename Resp>
+static grpc::Status finish_role_write(Resp* response, bool success, const std::string& error,
+                                      grpc::Status status) {
+    response->set_success(success);
+    if (!success) response->set_error(error);
+    return status;
+}
 
-    SERVER_LOG_DEBUG("GRPCService", "DeleteRole called for role: " + request->role());
+grpc::Status GRPCFileService::CreateRole(grpc::ServerContext*,
+                                         const fileengine_rpc::CreateRoleRequest* request,
+                                         fileengine_rpc::CreateRoleResponse* response) {
+    bool ok; std::string err;
+    auto st = role_table_write("CreateRole", request->auth(),
+        [&](RoleManager& rm, const std::string& tenant, const AccountabilityContext& ctx) {
+            return rm.create_role(request->role(), tenant, ctx);
+        }, nullptr, &ok, &err);
+    return finish_role_write(response, ok, err, st);
+}
 
-    auto auth_context = request->auth();
-    std::string tenant = get_tenant_from_auth_context(auth_context);
-    std::string user = get_user_from_auth_context(auth_context);
-    std::vector<std::string> roles = get_roles_from_auth_context(auth_context);
-
-    // Get the database from the tenant manager
-    auto tenant_context = tenant_manager_->get_tenant_context(tenant);
-    if (!tenant_context || !tenant_context->db) {
-        response->set_success(false);
-        response->set_error("Tenant context not found or database unavailable");
-        SERVER_LOG_ERROR("GRPCService", "DeleteRole failed: Tenant context not found for tenant: " + tenant);
-        return grpc::Status::OK;
-    }
-
-    auto role_manager = std::make_shared<RoleManager>(tenant_context->db);
-    auto result = role_manager->delete_role(request->role(), tenant,
-                                            accountability_ctx(auth_context));
-
-    response->set_success(result.success);
-    if (!result.success) {
-        response->set_error(result.error);
-        SERVER_LOG_ERROR("GRPCService", "DeleteRole failed for role: " + request->role() + " with error: " + result.error);
-    } else {
-        SERVER_LOG_INFO("GRPCService", "DeleteRole successful for role: " + request->role());
+grpc::Status GRPCFileService::DeleteRole(grpc::ServerContext*,
+                                         const fileengine_rpc::DeleteRoleRequest* request,
+                                         fileengine_rpc::DeleteRoleResponse* response) {
+    bool ok; std::string err;
+    auto st = role_table_write("DeleteRole", request->auth(),
+        [&](RoleManager& rm, const std::string& tenant, const AccountabilityContext& ctx) {
+            return rm.delete_role(request->role(), tenant, ctx);
+        },
         // Data-governance event: deleting a role revokes its grants from all members.
-        filesystem_->publish_role_change(tenant, FileEventType::RoleDeleted,
-                                         request->role(), "", user);
-    }
-
-    return grpc::Status::OK;
+        [&](const std::string& tenant, const std::string& actor) {
+            filesystem_->publish_role_change(tenant, FileEventType::RoleDeleted,
+                                             request->role(), "", actor);
+        }, &ok, &err);
+    return finish_role_write(response, ok, err, st);
 }
 
-grpc::Status GRPCFileService::AssignUserToRole(grpc::ServerContext* context,
-                                             const fileengine_rpc::AssignUserToRoleRequest* request,
-                                             fileengine_rpc::AssignUserToRoleResponse* response) {
-    // Service authentication + capability gating. The interceptor made the
-    // decision in one place; this returns it. See CallerContext::verdict —
-    // a gRPC server interceptor cannot reject the RPC itself.
-    if (auto denied = service_auth_guard(); !denied.ok()) return denied;
-
-    SERVER_LOG_DEBUG("GRPCService", "AssignUserToRole called for user: " + request->user() + " to role: " + request->role());
-
-    auto auth_context = request->auth();
-    std::string tenant = get_tenant_from_auth_context(auth_context);
-    std::string user = get_user_from_auth_context(auth_context);
-    std::vector<std::string> roles = get_roles_from_auth_context(auth_context);
-
-    // Get the database from the tenant manager
-    auto tenant_context = tenant_manager_->get_tenant_context(tenant);
-    if (!tenant_context || !tenant_context->db) {
-        response->set_success(false);
-        response->set_error("Tenant context not found or database unavailable");
-        SERVER_LOG_ERROR("GRPCService", "AssignUserToRole failed: Tenant context not found for tenant: " + tenant);
-        return grpc::Status::OK;
-    }
-
-    auto role_manager = std::make_shared<RoleManager>(tenant_context->db);
-    auto result = role_manager->assign_user_to_role(request->user(), request->role(), tenant,
-                                                    accountability_ctx(auth_context));
-
-    response->set_success(result.success);
-    if (!result.success) {
-        response->set_error(result.error);
-        SERVER_LOG_ERROR("GRPCService", "AssignUserToRole failed for user: " + request->user() + " to role: " + request->role() + " with error: " + result.error);
-    } else {
-        SERVER_LOG_INFO("GRPCService", "AssignUserToRole successful for user: " + request->user() + " to role: " + request->role());
+grpc::Status GRPCFileService::AssignUserToRole(grpc::ServerContext*,
+                                               const fileengine_rpc::AssignUserToRoleRequest* request,
+                                               fileengine_rpc::AssignUserToRoleResponse* response) {
+    bool ok; std::string err;
+    auto st = role_table_write("AssignUserToRole", request->auth(),
+        [&](RoleManager& rm, const std::string& tenant, const AccountabilityContext& ctx) {
+            return rm.assign_user_to_role(request->user(), request->role(), tenant, ctx);
+        },
         // Data-governance event: role membership grants effective access.
-        filesystem_->publish_role_change(tenant, FileEventType::RoleAssigned,
-                                         request->role(), request->user(), user);
-    }
-
-    return grpc::Status::OK;
+        [&](const std::string& tenant, const std::string& actor) {
+            filesystem_->publish_role_change(tenant, FileEventType::RoleAssigned,
+                                             request->role(), request->user(), actor);
+        }, &ok, &err);
+    return finish_role_write(response, ok, err, st);
 }
 
-grpc::Status GRPCFileService::RemoveUserFromRole(grpc::ServerContext* context,
-                                               const fileengine_rpc::RemoveUserFromRoleRequest* request,
-                                               fileengine_rpc::RemoveUserFromRoleResponse* response) {
-    // Service authentication + capability gating. The interceptor made the
-    // decision in one place; this returns it. See CallerContext::verdict —
-    // a gRPC server interceptor cannot reject the RPC itself.
-    if (auto denied = service_auth_guard(); !denied.ok()) return denied;
-
-    SERVER_LOG_DEBUG("GRPCService", "RemoveUserFromRole called for user: " + request->user() + " from role: " + request->role());
-
-    auto auth_context = request->auth();
-    std::string tenant = get_tenant_from_auth_context(auth_context);
-    std::string user = get_user_from_auth_context(auth_context);
-    std::vector<std::string> roles = get_roles_from_auth_context(auth_context);
-
-    // Get the database from the tenant manager
-    auto tenant_context = tenant_manager_->get_tenant_context(tenant);
-    if (!tenant_context || !tenant_context->db) {
-        response->set_success(false);
-        response->set_error("Tenant context not found or database unavailable");
-        SERVER_LOG_ERROR("GRPCService", "RemoveUserFromRole failed: Tenant context not found for tenant: " + tenant);
-        return grpc::Status::OK;
-    }
-
-    auto role_manager = std::make_shared<RoleManager>(tenant_context->db);
-    auto result = role_manager->remove_user_from_role(request->user(), request->role(), tenant,
-                                                      accountability_ctx(auth_context));
-
-    response->set_success(result.success);
-    if (!result.success) {
-        response->set_error(result.error);
-        SERVER_LOG_ERROR("GRPCService", "RemoveUserFromRole failed for user: " + request->user() + " from role: " + request->role() + " with error: " + result.error);
-    } else {
-        SERVER_LOG_INFO("GRPCService", "RemoveUserFromRole successful for user: " + request->user() + " from role: " + request->role());
+grpc::Status GRPCFileService::RemoveUserFromRole(grpc::ServerContext*,
+                                                 const fileengine_rpc::RemoveUserFromRoleRequest* request,
+                                                 fileengine_rpc::RemoveUserFromRoleResponse* response) {
+    bool ok; std::string err;
+    auto st = role_table_write("RemoveUserFromRole", request->auth(),
+        [&](RoleManager& rm, const std::string& tenant, const AccountabilityContext& ctx) {
+            return rm.remove_user_from_role(request->user(), request->role(), tenant, ctx);
+        },
         // Data-governance event: removing membership revokes effective access.
-        filesystem_->publish_role_change(tenant, FileEventType::RoleMemberRemoved,
-                                         request->role(), request->user(), user);
-    }
-
-    return grpc::Status::OK;
+        [&](const std::string& tenant, const std::string& actor) {
+            filesystem_->publish_role_change(tenant, FileEventType::RoleMemberRemoved,
+                                             request->role(), request->user(), actor);
+        }, &ok, &err);
+    return finish_role_write(response, ok, err, st);
 }
 
 grpc::Status GRPCFileService::GetRolesForUser(grpc::ServerContext* context,

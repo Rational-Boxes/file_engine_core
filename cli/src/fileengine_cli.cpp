@@ -1070,86 +1070,62 @@ public:
     }
 
     // Role management operations
+    // Role writes. The core refuses these (FAILED_PRECONDITION) unless it runs
+    // with FILEENGINE_ROLE_TABLE_WRITES=true: membership lives in the directory,
+    // written through ldap_manager. One path for all four, so the reason is
+    // reported the same way — a non-OK status carries it in the status, not
+    // the (empty) response.
+    template <typename Req, typename Resp, typename Call>
+    bool role_write(Req& request, const std::string& requesting_user, const std::string& tenant,
+                    Call call, const std::string& done, const std::string& failed) {
+        *request.mutable_auth() = create_auth_context(requesting_user, roles_, tenant);
+        Resp response;
+        grpc::ClientContext context;
+        cli::attach_cli_token(context);
+        grpc::Status status = call(&context, request, &response);
+        if (status.ok() && response.success()) {
+            std::cout << "✓ " << done << " in tenant '" << tenant << "'" << std::endl;
+            return true;
+        }
+        std::cout << "✗ Failed to " << failed << " in tenant '" << tenant << "': "
+                  << (status.ok() ? response.error() : status.error_message()) << std::endl;
+        return false;
+    }
+
     bool create_role(const std::string& role, const std::string& user, const std::string& tenant = "default") {
         CreateRoleRequest request;
         request.set_role(role);
-        *request.mutable_auth() = create_auth_context(user, roles_, tenant);
-
-        CreateRoleResponse response;
-        grpc::ClientContext context;
-        cli::attach_cli_token(context);
-
-        grpc::Status status = stub_->CreateRole(&context, request, &response);
-
-        if (status.ok() && response.success()) {
-            std::cout << "✓ Created role '" << role << "' in tenant '" << tenant << "'" << std::endl;
-            return true;
-        } else {
-            std::cout << "✗ Failed to create role '" << role << "' in tenant '" << tenant << "': " << response.error() << std::endl;
-            return false;
-        }
+        return role_write<CreateRoleRequest, CreateRoleResponse>(request, user, tenant,
+            [&](auto* c, auto& rq, auto* rs) { return stub_->CreateRole(c, rq, rs); },
+            "Created role '" + role + "'", "create role '" + role + "'");
     }
 
     bool delete_role(const std::string& role, const std::string& user, const std::string& tenant = "default") {
         DeleteRoleRequest request;
         request.set_role(role);
-        *request.mutable_auth() = create_auth_context(user, roles_, tenant);
-
-        DeleteRoleResponse response;
-        grpc::ClientContext context;
-        cli::attach_cli_token(context);
-
-        grpc::Status status = stub_->DeleteRole(&context, request, &response);
-
-        if (status.ok() && response.success()) {
-            std::cout << "✓ Deleted role '" << role << "' in tenant '" << tenant << "'" << std::endl;
-            return true;
-        } else {
-            std::cout << "✗ Failed to delete role '" << role << "' in tenant '" << tenant << "': " << response.error() << std::endl;
-            return false;
-        }
+        return role_write<DeleteRoleRequest, DeleteRoleResponse>(request, user, tenant,
+            [&](auto* c, auto& rq, auto* rs) { return stub_->DeleteRole(c, rq, rs); },
+            "Deleted role '" + role + "'", "delete role '" + role + "'");
     }
 
     bool assign_user_to_role(const std::string& user, const std::string& role, const std::string& requesting_user, const std::string& tenant = "default") {
         AssignUserToRoleRequest request;
         request.set_user(user);
         request.set_role(role);
-        *request.mutable_auth() = create_auth_context(requesting_user, roles_, tenant);
-
-        AssignUserToRoleResponse response;
-        grpc::ClientContext context;
-        cli::attach_cli_token(context);
-
-        grpc::Status status = stub_->AssignUserToRole(&context, request, &response);
-
-        if (status.ok() && response.success()) {
-            std::cout << "✓ Assigned user '" << user << "' to role '" << role << "' in tenant '" << tenant << "'" << std::endl;
-            return true;
-        } else {
-            std::cout << "✗ Failed to assign user '" << user << "' to role '" << role << "' in tenant '" << tenant << "': " << response.error() << std::endl;
-            return false;
-        }
+        return role_write<AssignUserToRoleRequest, AssignUserToRoleResponse>(request, requesting_user, tenant,
+            [&](auto* c, auto& rq, auto* rs) { return stub_->AssignUserToRole(c, rq, rs); },
+            "Assigned user '" + user + "' to role '" + role + "'",
+            "assign user '" + user + "' to role '" + role + "'");
     }
 
     bool remove_user_from_role(const std::string& user, const std::string& role, const std::string& requesting_user, const std::string& tenant = "default") {
         RemoveUserFromRoleRequest request;
         request.set_user(user);
         request.set_role(role);
-        *request.mutable_auth() = create_auth_context(requesting_user, roles_, tenant);
-
-        RemoveUserFromRoleResponse response;
-        grpc::ClientContext context;
-        cli::attach_cli_token(context);
-
-        grpc::Status status = stub_->RemoveUserFromRole(&context, request, &response);
-
-        if (status.ok() && response.success()) {
-            std::cout << "✓ Removed user '" << user << "' from role '" << role << "' in tenant '" << tenant << "'" << std::endl;
-            return true;
-        } else {
-            std::cout << "✗ Failed to remove user '" << user << "' from role '" << role << "' in tenant '" << tenant << "': " << response.error() << std::endl;
-            return false;
-        }
+        return role_write<RemoveUserFromRoleRequest, RemoveUserFromRoleResponse>(request, requesting_user, tenant,
+            [&](auto* c, auto& rq, auto* rs) { return stub_->RemoveUserFromRole(c, rq, rs); },
+            "Removed user '" + user + "' from role '" + role + "'",
+            "remove user '" + user + "' from role '" + role + "'");
     }
 
     bool list_roles_for_user(const std::string& user, const std::string& requesting_user, const std::string& tenant = "default") {
@@ -1559,6 +1535,9 @@ int main(int argc, char** argv) {
         std::cout << "  list_roles <user>                     - List roles for a user (uid or email)" << std::endl;
         std::cout << "  list_users <role>                     - List users in a role" << std::endl;
         std::cout << "  list_all_roles                        - List all roles" << std::endl;
+        std::cout << "  (The four role writes are refused unless the core runs with" << std::endl;
+        std::cout << "   FILEENGINE_ROLE_TABLE_WRITES=true: membership lives in the directory," << std::endl;
+        std::cout << "   written through ldap_manager's /v1/admin/roles API.)" << std::endl;
         std::cout << "  (The three list_* read the directory: FILEENGINE_LDAP_ENDPOINT, _BIND_DN," << std::endl;
         std::cout << "   _BIND_PASSWORD, _USER_BASE, _TENANT_BASE, from the environment or .env.)" << std::endl;
         std::cout << "  (Use -t or --tenant option to specify tenant)" << std::endl;
