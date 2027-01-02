@@ -24,6 +24,9 @@
 #include "tenant_manager.h"
 #include "file_culler.h"
 #include "event_sink.h"
+#include "chunked_upload.h"
+#include <deque>
+#include <set>
 #include <string>
 #include <vector>
 #include <memory>
@@ -42,6 +45,45 @@ public:
     FileSystem(std::shared_ptr<TenantManager> tenant_manager);
 
     virtual ~FileSystem();
+
+    // -----------------------------------------------------------------------
+    // Chunked, resumable uploads (chunked_upload.h,
+    // PROPOSAL_chunked_uploads.md). Sessions belong to their creator and
+    // tenant: every call but create takes the caller's identity and answers
+    // NotFound for anyone else's. WRITE is checked at create AND at commit.
+    // -----------------------------------------------------------------------
+    UploadResult<UploadSession> create_upload(const CreateUploadRequest& req, const std::string& user,
+                                              const std::vector<std::string>& roles, const std::string& tenant);
+    //: Stream part `n`'s plaintext through `next_chunk` (as put_stream). It is
+    //: sealed into v2 blocks and written in place as it arrives — never held
+    //: whole. `expected_sha256` (hex, optional) is verified. Re-sending a part
+    //: replaces it.
+    UploadResult<UploadPartRecord> upload_part(const std::string& upload_id, uint32_t n,
+                                               const std::function<bool(std::vector<uint8_t>&)>& next_chunk,
+                                               const std::string& expected_sha256, const std::string& user,
+                                               const std::string& tenant);
+    UploadResult<UploadStatus> get_upload(const std::string& upload_id, const std::string& user,
+                                          const std::string& tenant);
+    UploadResult<UploadCommitResult> complete_upload(const std::string& upload_id,
+                                                     const CompleteUploadOptions& opts, const std::string& user,
+                                                     const std::vector<std::string>& roles,
+                                                     const std::string& tenant);
+    UploadResult<bool> abort_upload(const std::string& upload_id, const std::string& user,
+                                    const std::string& tenant);
+    //: Abort expired sessions, recover commits stuck by a crash, and clear
+    //: finished rows. Runs periodically on the upload maintenance thread;
+    //: public so tests and operators can run it now. Returns sessions handled.
+    int sweep_expired_uploads();
+    void set_upload_limits(const UploadLimits& limits);
+    UploadLimits upload_limits() const;
+    //: D2: the whole-file hash of a version, once the background pass has
+    //: computed it ("" until then), and whether a client-declared hash disagreed.
+    Result<std::string> version_content_sha256(const std::string& file_uid, const std::string& version,
+                                               const std::string& tenant);
+    Result<bool> version_hash_mismatch(const std::string& file_uid, const std::string& version,
+                                       const std::string& tenant);
+    //: Block until the background hash queue is empty, up to timeout_ms.
+    bool wait_for_upload_hashes(int timeout_ms);
 
     // Directory operations - now using UUIDs
     virtual Result<std::string> mkdir(const std::string& parent_uid, const std::string& name,
@@ -500,6 +542,36 @@ private:
 
     // Method run by the backup worker thread
     void backup_worker_loop();
+
+    // Chunked uploads: limits, the parts being written now (so two writers of
+    // one part, or a commit racing a part, are refused rather than
+    // interleaved), and the maintenance thread (expiry sweep + D2 hashing).
+    mutable std::mutex upload_limits_mu_;
+    UploadLimits upload_limits_;
+    std::mutex upload_parts_mu_;
+    std::set<std::string> upload_parts_inflight_;   // "<id>/<n>"
+    struct UploadHashJob {
+        std::string tenant, file_uid, version, declared_sha256;
+    };
+    std::mutex upload_maint_mu_;
+    std::condition_variable upload_maint_cv_;
+    std::deque<UploadHashJob> upload_hash_queue_;
+    int upload_hash_busy_ = 0;
+    std::condition_variable upload_hash_idle_cv_;
+    std::atomic<bool> upload_maint_running_{false};
+    std::thread upload_maint_thread_;
+    void start_upload_maintenance();
+    void stop_upload_maintenance();
+    void upload_maintenance_loop();
+    void hash_uploaded_version(const UploadHashJob& job);
+    bool part_claim(const std::string& id, uint32_t n);
+    void part_release(const std::string& id, uint32_t n);
+    bool parts_in_flight(const std::string& id);
+    void discard_upload_files(const UploadSession& s);
+    UploadResult<UploadCommitResult> reencode_upload_into(const UploadSession& s, const std::string& target_uid,
+                                                          const std::string& user,
+                                                          const std::vector<std::string>& roles,
+                                                          const std::string& tenant);
 };
 
 } // namespace fileengine

@@ -128,6 +128,47 @@ int main() {
     check(!load_in(dir).role_table_writes, "the environment can turn them back off over .env");
     unsetenv("FILEENGINE_ROLE_TABLE_WRITES");
 
+    // --- chunked upload limits (PROPOSAL_chunked_uploads.md §10) ----------
+    // Limits against size-based denial of service (D5): they must reach the
+    // core from every configuration source, or the deployment runs on the
+    // built-in numbers while believing it set its own.
+    write_env(dir, "");
+    for (const char* k : {"FILEENGINE_UPLOAD_PART_SIZE_MB", "FILEENGINE_UPLOAD_MAX_FILE_MB",
+                          "FILEENGINE_UPLOAD_MAX_INFLIGHT_MB_PER_USER", "FILEENGINE_UPLOAD_MAX_OPEN_SESSIONS_PER_USER",
+                          "FILEENGINE_UPLOAD_DISK_FLOOR_MB", "FILEENGINE_UPLOAD_DISK_FLOOR_PERCENT",
+                          "FILEENGINE_UPLOAD_SESSION_TTL_SECONDS"}) unsetenv(k);
+    {
+        auto c = load_in(dir);
+        check(c.upload_part_size_mb == 64 && c.upload_max_file_mb == 16384 &&
+              c.upload_max_inflight_mb_per_user == 32768 && c.upload_max_open_sessions_per_user == 20 &&
+              c.upload_disk_floor_mb == 10240 && c.upload_disk_floor_percent == 10 &&
+              c.upload_session_ttl_seconds == 86400,
+              "upload limits default to the proposal's numbers");
+    }
+    setenv("FILEENGINE_UPLOAD_MAX_FILE_MB", "2048", 1);
+    setenv("FILEENGINE_UPLOAD_PART_SIZE_MB", "32", 1);
+    setenv("FILEENGINE_UPLOAD_SESSION_TTL_SECONDS", "3600", 1);
+    {
+        auto c = load_in(dir);
+        check(c.upload_max_file_mb == 2048 && c.upload_part_size_mb == 32 && c.upload_session_ttl_seconds == 3600,
+              "the environment sets upload limits");
+    }
+    unsetenv("FILEENGINE_UPLOAD_MAX_FILE_MB");
+    unsetenv("FILEENGINE_UPLOAD_PART_SIZE_MB");
+    unsetenv("FILEENGINE_UPLOAD_SESSION_TTL_SECONDS");
+    write_env(dir, "FILEENGINE_UPLOAD_MAX_INFLIGHT_MB_PER_USER=1000\nFILEENGINE_UPLOAD_DISK_FLOOR_PERCENT=5\n"
+                   "FILEENGINE_UPLOAD_MAX_OPEN_SESSIONS_PER_USER=3\nFILEENGINE_UPLOAD_DISK_FLOOR_MB=100\n");
+    {
+        auto c = load_in(dir);
+        check(c.upload_max_inflight_mb_per_user == 1000 && c.upload_disk_floor_percent == 5 &&
+              c.upload_max_open_sessions_per_user == 3 && c.upload_disk_floor_mb == 100,
+              ".env sets upload limits");
+    }
+    setenv("FILEENGINE_UPLOAD_DISK_FLOOR_PERCENT", "20", 1);
+    check(load_in(dir).upload_disk_floor_percent == 20, "the environment overrides .env for upload limits");
+    unsetenv("FILEENGINE_UPLOAD_DISK_FLOOR_PERCENT");
+    write_env(dir, "");
+
     // --- a string whose value equals its default -------------------------
     write_env(dir, "FILEENGINE_S3_REGION=eu-west-2\n");
     setenv("FILEENGINE_S3_REGION", "us-east-1", 1);   // the built-in default

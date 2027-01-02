@@ -222,6 +222,77 @@ Error encode(const std::vector<uint8_t>& plaintext, const std::string& key,
              const VersionIdentity& id, std::vector<uint8_t>& out,
              const Options& opts = {});
 
+
+//: Out-of-order block sealing, for chunked uploads
+//: (PROPOSAL_chunked_uploads.md §4.2, decision D1).
+//
+// Writer is single-pass: it needs its input in order, and it only learns which
+// block is final when finish() is called. A resumable upload has neither
+// property — parts arrive in any order, possibly at different core processes,
+// possibly days apart. It does, however, know the total size up front, and that
+// is enough: with compression OFF every block's stored length is arithmetic
+// (plaintext + tag), so every block has a fixed stored offset, and the final
+// block is simply the one that covers the last declared byte.
+//
+// So a BlockSealer is built from the declared size, seals any block on demand
+// into bytes that belong at block_stored_offset(i), and produces the trailer and
+// footer without needing to have seen any block at all. The result is an
+// ordinary v2 blob — Reader does not know, and cannot tell, how it was written.
+//
+// It never compresses. That is the price of the arithmetic, and a deliberate
+// one: the files large enough to need chunking are overwhelmingly media and
+// archives, which do not compress anyway (D1).
+//
+// The salt is generated ONCE, by the first constructor, and lives in the header
+// bytes. A later sealer for the same upload — after a restart — is built from
+// those persisted bytes by the second constructor, and its blocks verify
+// alongside the first's, because the AAD binds the header bytes themselves.
+class BlockSealer {
+public:
+    //: A new upload: fresh salt.
+    BlockSealer(const std::string& key, const VersionIdentity& id,
+                uint64_t plaintext_size, const Options& opts);
+    //: An upload already in progress: adopt the persisted header. Refused when
+    //: the header names another version (IdentityMismatch), declares
+    //: compression, or disagrees with `opts` about encryption.
+    BlockSealer(const std::string& key, const VersionIdentity& id,
+                uint64_t plaintext_size, const std::vector<uint8_t>& header_bytes,
+                const Options& opts);
+    ~BlockSealer();
+    BlockSealer(const BlockSealer&) = delete;
+    BlockSealer& operator=(const BlockSealer&) = delete;
+
+    //: Non-Ok when construction failed; every other call then returns it.
+    Error error() const;
+
+    //: The serialized header: write it at offset 0, and persist it so a later
+    //: sealer can continue the same blob.
+    const std::vector<uint8_t>& header_bytes() const;
+
+    uint32_t block_size() const;
+    //: At least 1: an empty payload is one empty final block, as with Writer.
+    uint32_t block_count() const;
+    uint64_t plaintext_size() const;
+    //: Plaintext bytes block `i` must be sealed from: block_size, except the last.
+    size_t block_plaintext_len(uint32_t i) const;
+    size_t block_stored_len(uint32_t i) const;
+    uint64_t block_stored_offset(uint32_t i) const;
+    //: Where the trailer starts, and the blob's total stored size.
+    uint64_t tail_offset() const;
+    uint64_t stored_size() const;
+
+    //: Seal block `i`. `n` must equal block_plaintext_len(i) exactly — a short
+    //: or long block would shift every later offset. Thread-safe: it reads only
+    //: immutable state, so parts may be sealed concurrently.
+    Error seal_block(uint32_t i, const uint8_t* data, size_t n, std::vector<uint8_t>& out) const;
+    //: The sealed trailer followed by the footer, for tail_offset().
+    Error tail(std::vector<uint8_t>& out) const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 // ---------------------------------------------------------------------------
 // Reading
 // ---------------------------------------------------------------------------

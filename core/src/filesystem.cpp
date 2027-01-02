@@ -127,6 +127,8 @@ FileSystem::FileSystem(std::shared_ptr<TenantManager> tenant_manager)
     // The actual initialization will happen when the server sets it up with storage tracker
     // Start the async backup worker thread
     start_async_backup_worker();
+    // Expiry sweep + background content hashing for chunked uploads.
+    start_upload_maintenance();
 }
 
 FileSystem::~FileSystem() {
@@ -1062,9 +1064,17 @@ Result<void> FileSystem::put_stream(const std::string& file_uid,
     // recomputed on read — nothing later in the stream can revise it.
     std::vector<uint8_t> first_chunk;
     {
+        // next_chunk THROWS when its input failed rather than ended (a client
+        // that went away mid-upload): that must fail the write, never be
+        // mistaken for end-of-input and commit a truncated version. The probe
+        // is outside the main try below, so it needs its own.
         std::vector<uint8_t> probe;
-        while (next_chunk(probe)) {
-            if (!probe.empty()) { first_chunk = probe; break; }
+        try {
+            while (next_chunk(probe)) {
+                if (!probe.empty()) { first_chunk = probe; break; }
+            }
+        } catch (const std::exception& e) {
+            return Result<void>::err(std::string("Failed to stream file to storage: ") + e.what());
         }
     }
     CompressionPolicyConfig stream_cfg;
@@ -2943,6 +2953,7 @@ bool FileSystem::audit_target_is_hidden_child(const std::string& uid, const std:
 }
 
 void FileSystem::shutdown() {
+    stop_upload_maintenance();
     // Stop the async backup worker thread
     stop_async_backup_worker();
 

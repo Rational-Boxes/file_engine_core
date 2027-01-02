@@ -216,6 +216,19 @@ struct Config {
     // role table. Off by default: membership lives in the directory, and with it
     // off those RPCs refuse rather than answer success for a change nothing reads.
     bool        role_table_writes = false;
+
+    // Chunked uploads (PROPOSAL_chunked_uploads.md §10). Limits against
+    // size-based denial of service (D5), all enforced at session create. The
+    // defaults are sized to the 2027-01 production host (29 GB free of 158 GB)
+    // and are configuration, not code. MiB units keep the part size on the
+    // 1 MiB v2 block grid by construction.
+    long long   upload_part_size_mb = 64;                 // FILEENGINE_UPLOAD_PART_SIZE_MB
+    long long   upload_max_file_mb = 16384;               // FILEENGINE_UPLOAD_MAX_FILE_MB (16 GiB)
+    long long   upload_max_inflight_mb_per_user = 32768;  // FILEENGINE_UPLOAD_MAX_INFLIGHT_MB_PER_USER
+    int         upload_max_open_sessions_per_user = 20;   // FILEENGINE_UPLOAD_MAX_OPEN_SESSIONS_PER_USER
+    long long   upload_disk_floor_mb = 10240;             // FILEENGINE_UPLOAD_DISK_FLOOR_MB
+    int         upload_disk_floor_percent = 10;           // FILEENGINE_UPLOAD_DISK_FLOOR_PERCENT
+    long long   upload_session_ttl_seconds = 86400;       // FILEENGINE_UPLOAD_SESSION_TTL_SECONDS
 };
 
 class ConfigLoader {

@@ -44,6 +44,13 @@ static void bump_ancestor_subtree_mtime(PGconn* conn, const std::string& schema,
 static void invalidate_ancestor_subtree_mtime(PGconn* conn, const std::string& schema,
                                               const std::string& file_uid);
 
+// The advisory-lock key for a file's version head. One definition, because
+// insert_version and upload_commit must agree on it exactly or the lock is two
+// locks and if_match is no longer a compare-and-set.
+static std::string head_lock_key(const std::string& schema, const std::string& file_uid) {
+    return "fileengine:head:" + schema + ":" + file_uid;
+}
+
 // Include the Database class implementation methods in full
 Database::Database(const std::string& host, int port, const std::string& dbname,
                    const std::string& user, const std::string& password, int pool_size)
@@ -343,6 +350,70 @@ Result<void> Database::create_schema() {
     }
     SERVER_LOG_INFO("Database", "Successfully created or verified global tables.");
     PQclear(res1);
+
+    // Chunked upload sessions (PROPOSAL_chunked_uploads.md §4.1). GLOBAL, with
+    // a tenant column: the disk reservation they carry is a property of the
+    // volume, which every tenant shares, and the expiry sweep is one query
+    // rather than one per tenant. Every lookup filters by tenant and owner.
+    //
+    // Serialised with an advisory lock because IF NOT EXISTS is idempotent but
+    // not concurrency-safe: two processes creating the same table race on the
+    // catalog and one fails (tenant-provisioning DDL race, 2026).
+    {
+        const char* upload_sql = R"SQL(
+            BEGIN;
+            SELECT pg_advisory_xact_lock(hashtextextended('fileengine:upload_session_ddl', 0));
+            CREATE TABLE IF NOT EXISTS public.upload_session (
+                id                VARCHAR(64)  PRIMARY KEY,
+                tenant            VARCHAR(255) NOT NULL,
+                owner_uid         TEXT         NOT NULL,
+                file_uid          VARCHAR(64)  NOT NULL,
+                create_file       BOOLEAN      NOT NULL,
+                parent_uid        VARCHAR(64),
+                name              TEXT,
+                declared_size     BIGINT       NOT NULL CHECK (declared_size >= 0),
+                part_size         BIGINT       NOT NULL CHECK (part_size > 0),
+                block_size        INTEGER      NOT NULL CHECK (block_size > 0),
+                header            TEXT         NOT NULL,
+                encrypted         BOOLEAN      NOT NULL,
+                version_timestamp VARCHAR(64)  NOT NULL,
+                storage_path      TEXT         NOT NULL,
+                if_match          VARCHAR(64),
+                declared_sha256   VARCHAR(64),
+                bytes_received    BIGINT       NOT NULL DEFAULT 0,
+                ttl_seconds       BIGINT       NOT NULL,
+                created_at        TIMESTAMPTZ  NOT NULL DEFAULT now(),
+                last_activity     TIMESTAMPTZ  NOT NULL DEFAULT now(),
+                expires_at        TIMESTAMPTZ  NOT NULL,
+                state             VARCHAR(16)  NOT NULL
+                    CHECK (state IN ('open', 'committing', 'done', 'aborted'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_upload_session_owner
+                ON public.upload_session (tenant, owner_uid, state);
+            CREATE INDEX IF NOT EXISTS idx_upload_session_expiry
+                ON public.upload_session (state, expires_at);
+            CREATE TABLE IF NOT EXISTS public.upload_part (
+                upload_id     VARCHAR(64) NOT NULL REFERENCES public.upload_session(id) ON DELETE CASCADE,
+                n             INTEGER     NOT NULL CHECK (n >= 0),
+                plaintext_len BIGINT      NOT NULL,
+                sha256        VARCHAR(64) NOT NULL,
+                received_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+                PRIMARY KEY (upload_id, n)
+            );
+            COMMIT;
+        )SQL";
+        PGresult* ur = PQexec(pg_conn, upload_sql);
+        if (PQresultStatus(ur) != PGRES_COMMAND_OK) {
+            std::string error_msg = "Failed to create upload session tables: " + std::string(PQerrorMessage(pg_conn));
+            PQclear(ur);
+            PGresult* rb = PQexec(pg_conn, "ROLLBACK;");
+            if (rb) PQclear(rb);
+            SERVER_LOG_ERROR("Database", error_msg);
+            connection_pool_->release(conn);
+            return Result<void>::err(error_msg);
+        }
+        PQclear(ur);
+    }
 
     // Release the connection back to the pool
     connection_pool_->release(conn);
@@ -1802,8 +1873,14 @@ Result<int64_t> Database::insert_version(const std::string& file_uid, const std:
 
     // Insert the version into the versions table with its storage path
     // Keep the version_timestamp as a string to avoid conversion issues
-    std::string insert_sql = "INSERT INTO \"" + schema_name + "\".versions (file_uid, version_timestamp, size, storage_path, revised_by) "
-                             "VALUES ($1, $2, $3, $4, $5) "
+    // The file's HEAD LOCK is taken first, in the same statement (so the same
+    // implicit transaction): a conditional commit (upload_commit's if_match)
+    // checks the head under this lock, and it is only a real compare-and-set
+    // if every writer that can move the head takes it too. Held for one
+    // statement; uncontended it costs nothing measurable.
+    std::string insert_sql = "WITH head_lock AS (SELECT pg_advisory_xact_lock(hashtextextended($6, 0))) "
+                             "INSERT INTO \"" + schema_name + "\".versions (file_uid, version_timestamp, size, storage_path, revised_by) "
+                             "SELECT $1, $2, $3::bigint, $4, $5 FROM head_lock "
                              // A version row is never re-pointed. This used to be DO UPDATE,
                              // which let two writes that drew the same version id both
                              // succeed onto one blob (version_id.h); now the second fails.
@@ -1811,15 +1888,17 @@ Result<int64_t> Database::insert_version(const std::string& file_uid, const std:
                              "RETURNING id;";
     // Own the size string so param_values doesn't point at a freed temporary.
     std::string size_str = std::to_string(size);
-    const char* param_values[5] = {
+    const std::string lock_key = head_lock_key(schema_name, file_uid);
+    const char* param_values[6] = {
         file_uid.c_str(),
         version_timestamp.c_str(),  // Keep as string
         size_str.c_str(),
         storage_path.c_str(),
-        revised_by.c_str()          // acting user who wrote this revision
+        revised_by.c_str(),         // acting user who wrote this revision
+        lock_key.c_str()
     };
 
-    PGresult* res = PQexecParams(pg_conn, insert_sql.c_str(), 5, nullptr, param_values, nullptr, nullptr, 0);
+    PGresult* res = PQexecParams(pg_conn, insert_sql.c_str(), 6, nullptr, param_values, nullptr, nullptr, 0);
 
     if (PQresultStatus(res) == PGRES_TUPLES_OK) {
         if (PQntuples(res) > 0) {
@@ -4738,6 +4817,24 @@ Result<void> Database::create_tenant_schema(const std::string& tenant,
     res = PQexec(pg_conn, migrate_versions_revised_by.c_str());
     PQclear(res);  // column may already exist; status is irrelevant
 
+    // Per-version content hash (PROPOSAL_chunked_uploads.md D2): computed
+    // after commit by a background pass, so NULL means "not computed (yet)",
+    // never "empty". declared_sha256 keeps what a client claimed, and the
+    // mismatch flag records a disagreement instead of letting it vanish.
+    {
+        const std::string migrate_versions_hash =
+            "ALTER TABLE \"" + escaped_schema + "\".versions "
+            "ADD COLUMN IF NOT EXISTS content_sha256 VARCHAR(64), "
+            "ADD COLUMN IF NOT EXISTS declared_sha256 VARCHAR(64), "
+            "ADD COLUMN IF NOT EXISTS content_sha256_mismatch BOOLEAN NOT NULL DEFAULT FALSE;";
+        PGresult* hr = PQexec(pg_conn, migrate_versions_hash.c_str());
+        if (PQresultStatus(hr) != PGRES_COMMAND_OK) {
+            SERVER_LOG_ERROR("Database::create_tenant_schema",
+                             "versions content-hash migration failed: " + std::string(PQerrorMessage(pg_conn)));
+        }
+        PQclear(hr);
+    }
+
     res = PQexec(pg_conn, migrate_versions_transform.c_str());
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         // Unlike revised_by this one is load-bearing: without it every read
@@ -7317,6 +7414,419 @@ Result<Database::TenantStorageSummary> Database::tenant_storage_summary(const st
     PQclear(res);
     connection_pool_->release(conn);
     return Result<TenantStorageSummary>::ok(out);
+}
+
+
+// ===========================================================================
+// Chunked uploads (PROPOSAL_chunked_uploads.md §4)
+// ===========================================================================
+
+namespace {
+
+// RAII over one pooled connection, so the many early returns below cannot leak
+// it — the pool is small and a leaked connection is a stranded caller.
+class UploadConn {
+public:
+    UploadConn(std::shared_ptr<ConnectionPool> pool, std::shared_ptr<DatabaseConnection> c)
+        : pool_(std::move(pool)), c_(std::move(c)) {}
+    ~UploadConn() {
+        if (!c_) return;
+        if (in_tx_) { PGresult* r = PQexec(c_->get_connection(), "ROLLBACK;"); if (r) PQclear(r); }
+        pool_->release(c_);
+    }
+    bool ok() const { return c_ && c_->is_valid(); }
+    PGconn* pg() { return c_->get_connection(); }
+    bool begin() { return cmd("BEGIN;") && (in_tx_ = true); }
+    bool commit() { const bool ok = cmd("COMMIT;"); in_tx_ = false; return ok; }
+    bool cmd(const char* sql) {
+        PGresult* r = PQexec(pg(), sql);
+        const bool ok = PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK;
+        PQclear(r);
+        return ok;
+    }
+    std::string error() { return PQerrorMessage(pg()); }
+private:
+    std::shared_ptr<ConnectionPool> pool_;
+    std::shared_ptr<DatabaseConnection> c_;
+    bool in_tx_ = false;
+};
+
+// Owns a PGresult.
+struct PgRes {
+    PGresult* r = nullptr;
+    explicit PgRes(PGresult* x) : r(x) {}
+    ~PgRes() { if (r) PQclear(r); }
+    PgRes(const PgRes&) = delete;
+    PgRes& operator=(const PgRes&) = delete;
+    bool tuples() const { return PQresultStatus(r) == PGRES_TUPLES_OK; }
+    bool command() const { return PQresultStatus(r) == PGRES_COMMAND_OK || tuples(); }
+    int rows() const { return PQntuples(r); }
+    std::string get(int row, int col) const { return PQgetisnull(r, row, col) ? "" : PQgetvalue(r, row, col); }
+    bool null(int row, int col) const { return PQgetisnull(r, row, col); }
+};
+
+PGresult* exec_params(PGconn* c, const std::string& sql, const std::vector<std::string>& params,
+                      const std::vector<bool>& is_null = {}) {
+    std::vector<const char*> v;
+    v.reserve(params.size());
+    for (size_t i = 0; i < params.size(); ++i) {
+        v.push_back((i < is_null.size() && is_null[i]) ? nullptr : params[i].c_str());
+    }
+    return PQexecParams(c, sql.c_str(), static_cast<int>(v.size()), nullptr, v.data(), nullptr, nullptr, 0);
+}
+
+const char* kSessionColumns =
+    "id, tenant, owner_uid, file_uid, create_file, COALESCE(parent_uid, ''), COALESCE(name, ''), "
+    "declared_size, part_size, block_size, header, encrypted, version_timestamp, storage_path, "
+    "COALESCE(if_match, ''), COALESCE(declared_sha256, ''), bytes_received, "
+    "EXTRACT(EPOCH FROM created_at)::bigint, EXTRACT(EPOCH FROM expires_at)::bigint, state";
+
+UploadSession session_from_row(const PgRes& r, int i) {
+    UploadSession s;
+    s.id = r.get(i, 0);
+    s.tenant = r.get(i, 1);
+    s.owner = r.get(i, 2);
+    s.file_uid = r.get(i, 3);
+    s.create_file = r.get(i, 4) == "t";
+    s.parent_uid = r.get(i, 5);
+    s.name = r.get(i, 6);
+    s.declared_size = std::stoull(r.get(i, 7));
+    s.part_size = std::stoull(r.get(i, 8));
+    s.block_size = static_cast<uint32_t>(std::stoul(r.get(i, 9)));
+    s.header_hex = r.get(i, 10);
+    s.encrypted = r.get(i, 11) == "t";
+    s.version_timestamp = r.get(i, 12);
+    s.storage_path = r.get(i, 13);
+    s.if_match = r.get(i, 14);
+    s.declared_sha256 = r.get(i, 15);
+    s.bytes_received = std::stoull(r.get(i, 16));
+    s.created_at = std::stoll(r.get(i, 17));
+    s.expires_at = std::stoll(r.get(i, 18));
+    s.state = r.get(i, 19);
+    return s;
+}
+
+} // namespace
+
+UploadResult<UploadSession> Database::upload_insert(const UploadSession& s, const UploadLimits& limits,
+                                                    uint64_t free_bytes, uint64_t floor_bytes) {
+    using R = UploadResult<UploadSession>;
+    UploadConn c(connection_pool_, acquire(DbOp::Write));
+    if (!c.ok()) return R::fail(UploadError::Unavailable, "Failed to acquire database connection");
+    if (!c.begin()) return R::fail(UploadError::Internal, "BEGIN failed: " + c.error());
+
+    // ONE lock over every admission decision. Without it two creates could
+    // each see room for themselves and jointly overcommit the disk — exactly
+    // the burst the reservation exists to stop (§4.8 layer 3).
+    { PgRes l(PQexec(c.pg(), "SELECT pg_advisory_xact_lock(hashtextextended('fileengine:upload_admission', 0));"));
+      if (!l.tuples()) return R::fail(UploadError::Internal, "admission lock failed: " + c.error()); }
+
+    PgRes mine(exec_params(c.pg(),
+        "SELECT COUNT(*), COALESCE(SUM(declared_size), 0) FROM public.upload_session "
+        "WHERE tenant = $1 AND owner_uid = $2 AND state IN ('open', 'committing');",
+        {s.tenant, s.owner}));
+    if (!mine.tuples()) return R::fail(UploadError::Internal, "session count failed: " + c.error());
+    const long long open_count = std::stoll(mine.get(0, 0));
+    const unsigned long long inflight = std::stoull(mine.get(0, 1));
+    if (limits.max_open_sessions_per_user > 0 && open_count >= limits.max_open_sessions_per_user) {
+        return R::fail(UploadError::TooManySessions,
+                       "at most " + std::to_string(limits.max_open_sessions_per_user) +
+                       " uploads may be open at once");
+    }
+    if (inflight + s.declared_size > limits.max_inflight_bytes_per_user) {
+        return R::fail(UploadError::InflightExceeded,
+                       "open uploads would exceed " + std::to_string(limits.max_inflight_bytes_per_user) +
+                       " bytes in flight");
+    }
+
+    // What every open session may still write. Bytes already received are on
+    // disk, so they are already out of free_bytes; counting them again would
+    // reserve twice.
+    PgRes all(PQexec(c.pg(),
+        "SELECT COALESCE(SUM(GREATEST(declared_size - bytes_received, 0)), 0) FROM public.upload_session "
+        "WHERE state IN ('open', 'committing');"));
+    if (!all.tuples()) return R::fail(UploadError::Internal, "reservation sum failed: " + c.error());
+    const unsigned long long reserved = std::stoull(all.get(0, 0));
+    // free - reserved - declared >= floor, rearranged so nothing underflows.
+    if (static_cast<unsigned long long>(free_bytes) < reserved + s.declared_size + floor_bytes) {
+        return R::fail(UploadError::InsufficientStorage,
+                       "not enough storage for an upload of " + std::to_string(s.declared_size) + " bytes");
+    }
+
+    const std::string ttl = std::to_string(limits.session_ttl_seconds);
+    PgRes ins(exec_params(c.pg(),
+        std::string("INSERT INTO public.upload_session (id, tenant, owner_uid, file_uid, create_file, parent_uid, name, "
+        "declared_size, part_size, block_size, header, encrypted, version_timestamp, storage_path, if_match, "
+        "declared_sha256, ttl_seconds, expires_at, state) VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), NULLIF($7, ''), "
+        "$8, $9, $10, $11, $12, $13, $14, NULLIF($15, ''), NULLIF($16, ''), $17::bigint, "
+        "now() + make_interval(secs => $17::bigint), 'open') RETURNING ") + kSessionColumns + ";",
+        {s.id, s.tenant, s.owner, s.file_uid, s.create_file ? "true" : "false", s.parent_uid, s.name,
+         std::to_string(s.declared_size), std::to_string(s.part_size), std::to_string(s.block_size),
+         s.header_hex, s.encrypted ? "true" : "false", s.version_timestamp, s.storage_path, s.if_match,
+         s.declared_sha256, ttl}));
+    if (!ins.tuples() || ins.rows() != 1) return R::fail(UploadError::Internal, "session insert failed: " + c.error());
+    UploadSession out = session_from_row(ins, 0);
+    if (!c.commit()) return R::fail(UploadError::Internal, "COMMIT failed: " + c.error());
+    return R::success(std::move(out));
+}
+
+UploadResult<UploadStatus> Database::upload_get(const std::string& id, const std::string& tenant,
+                                                const std::string& owner) {
+    using R = UploadResult<UploadStatus>;
+    UploadConn c(connection_pool_, acquire(DbOp::Read));
+    if (!c.ok()) return R::fail(UploadError::Unavailable, "Failed to acquire database connection");
+    PgRes r(exec_params(c.pg(),
+        std::string("SELECT ") + kSessionColumns + " FROM public.upload_session "
+        "WHERE id = $1 AND tenant = $2 AND owner_uid = $3 AND state IN ('open', 'committing');",
+        {id, tenant, owner}));
+    if (!r.tuples()) return R::fail(UploadError::Internal, "session read failed: " + c.error());
+    // Someone else's session is indistinguishable from none at all.
+    if (r.rows() == 0) return R::fail(UploadError::NotFound, "no such upload");
+    UploadStatus st;
+    st.session = session_from_row(r, 0);
+    PgRes p(exec_params(c.pg(),
+        "SELECT n, plaintext_len, sha256 FROM public.upload_part WHERE upload_id = $1 ORDER BY n;", {id}));
+    if (!p.tuples()) return R::fail(UploadError::Internal, "part read failed: " + c.error());
+    for (int i = 0; i < p.rows(); ++i) {
+        UploadPartRecord pr;
+        pr.n = static_cast<uint32_t>(std::stoul(p.get(i, 0)));
+        pr.plaintext_len = std::stoull(p.get(i, 1));
+        pr.sha256 = p.get(i, 2);
+        st.parts.push_back(pr);
+    }
+    return R::success(std::move(st));
+}
+
+UploadResult<bool> Database::upload_record_part(const std::string& id, const std::string& tenant,
+                                                const UploadPartRecord& part) {
+    using R = UploadResult<bool>;
+    UploadConn c(connection_pool_, acquire(DbOp::Write));
+    if (!c.ok()) return R::fail(UploadError::Unavailable, "Failed to acquire database connection");
+    if (!c.begin()) return R::fail(UploadError::Internal, "BEGIN failed: " + c.error());
+    // Lock the session row: a part landing while a commit flips the state must
+    // either be counted by the commit or refused, never half of each.
+    PgRes lk(exec_params(c.pg(),
+        "SELECT state FROM public.upload_session WHERE id = $1 AND tenant = $2 FOR UPDATE;", {id, tenant}));
+    if (!lk.tuples()) return R::fail(UploadError::Internal, "session lock failed: " + c.error());
+    if (lk.rows() == 0) return R::fail(UploadError::NotFound, "no such upload");
+    if (lk.get(0, 0) != "open") return R::fail(UploadError::Conflict, "upload is " + lk.get(0, 0));
+    PgRes up(exec_params(c.pg(),
+        "INSERT INTO public.upload_part (upload_id, n, plaintext_len, sha256) VALUES ($1, $2, $3, $4) "
+        "ON CONFLICT (upload_id, n) DO UPDATE SET plaintext_len = EXCLUDED.plaintext_len, "
+        "sha256 = EXCLUDED.sha256, received_at = now();",
+        {id, std::to_string(part.n), std::to_string(part.plaintext_len), part.sha256}));
+    if (!up.command()) return R::fail(UploadError::Internal, "part record failed: " + c.error());
+    PgRes ss(exec_params(c.pg(),
+        "UPDATE public.upload_session SET "
+        "bytes_received = (SELECT COALESCE(SUM(plaintext_len), 0) FROM public.upload_part WHERE upload_id = $1), "
+        // The session's OWN ttl, fixed at create: a configuration change must
+        // not silently shorten or lengthen uploads already under way.
+        "last_activity = now(), expires_at = now() + make_interval(secs => ttl_seconds) WHERE id = $1;",
+        {id}));
+    if (!ss.command()) return R::fail(UploadError::Internal, "session update failed: " + c.error());
+    if (!c.commit()) return R::fail(UploadError::Internal, "COMMIT failed: " + c.error());
+    return R::success(true);
+}
+
+UploadResult<bool> Database::upload_forget_part(const std::string& id, const std::string& tenant, uint32_t n) {
+    using R = UploadResult<bool>;
+    UploadConn c(connection_pool_, acquire(DbOp::Write));
+    if (!c.ok()) return R::fail(UploadError::Unavailable, "Failed to acquire database connection");
+    PgRes d(exec_params(c.pg(),
+        "WITH gone AS (DELETE FROM public.upload_part p USING public.upload_session s "
+        "  WHERE p.upload_id = s.id AND s.id = $1 AND s.tenant = $2 AND s.state = 'open' AND p.n = $3 "
+        "  RETURNING p.plaintext_len) "
+        "UPDATE public.upload_session SET bytes_received = GREATEST(bytes_received - "
+        "  COALESCE((SELECT SUM(plaintext_len) FROM gone), 0), 0) WHERE id = $1;",
+        {id, tenant, std::to_string(n)}));
+    if (!d.command()) return R::fail(UploadError::Internal, "part forget failed: " + c.error());
+    return R::success(true);
+}
+
+UploadResult<bool> Database::upload_transition(const std::string& id, const std::string& tenant,
+                                               const std::string& from, const std::string& to) {
+    using R = UploadResult<bool>;
+    UploadConn c(connection_pool_, acquire(DbOp::Write));
+    if (!c.ok()) return R::fail(UploadError::Unavailable, "Failed to acquire database connection");
+    PgRes u(exec_params(c.pg(),
+        "UPDATE public.upload_session SET state = $4, last_activity = now() "
+        "WHERE id = $1 AND tenant = $2 AND state = $3 RETURNING id;",
+        {id, tenant, from, to}));
+    if (!u.tuples()) return R::fail(UploadError::Internal, "state change failed: " + c.error());
+    return R::success(u.rows() == 1);
+}
+
+UploadResult<bool> Database::upload_delete(const std::string& id, const std::string& tenant) {
+    using R = UploadResult<bool>;
+    UploadConn c(connection_pool_, acquire(DbOp::Write));
+    if (!c.ok()) return R::fail(UploadError::Unavailable, "Failed to acquire database connection");
+    PgRes d(exec_params(c.pg(), "DELETE FROM public.upload_session WHERE id = $1 AND tenant = $2 RETURNING id;",
+                        {id, tenant}));
+    if (!d.tuples()) return R::fail(UploadError::Internal, "session delete failed: " + c.error());
+    return R::success(d.rows() == 1);
+}
+
+UploadResult<std::vector<UploadSession>> Database::upload_list_stale(int64_t stuck_commit_seconds, int limit) {
+    using R = UploadResult<std::vector<UploadSession>>;
+    UploadConn c(connection_pool_, acquire(DbOp::Read));
+    if (!c.ok()) return R::fail(UploadError::Unavailable, "Failed to acquire database connection");
+    PgRes r(exec_params(c.pg(),
+        std::string("SELECT ") + kSessionColumns + " FROM public.upload_session "
+        "WHERE (state = 'open' AND expires_at < now()) "
+        "   OR (state = 'committing' AND last_activity < now() - make_interval(secs => $1::bigint)) "
+        "   OR (state IN ('aborted', 'done')) "
+        "ORDER BY expires_at LIMIT $2;",
+        {std::to_string(stuck_commit_seconds), std::to_string(limit)}));
+    if (!r.tuples()) return R::fail(UploadError::Internal, "stale scan failed: " + c.error());
+    std::vector<UploadSession> out;
+    for (int i = 0; i < r.rows(); ++i) out.push_back(session_from_row(r, i));
+    return R::success(std::move(out));
+}
+
+UploadResult<UploadCommitResult> Database::upload_commit(const UploadCommitArgs& a) {
+    using R = UploadResult<UploadCommitResult>;
+    UploadConn c(connection_pool_, acquire(DbOp::Write));
+    if (!c.ok()) return R::fail(UploadError::Unavailable, "Failed to acquire database connection");
+    const std::string schema = get_schema_prefix(a.tenant);
+    if (!c.begin()) return R::fail(UploadError::Internal, "BEGIN failed: " + c.error());
+
+    // The session must still be the one being committed: a second complete, or
+    // an abort that slipped in, finds it gone and changes nothing.
+    PgRes sess(exec_params(c.pg(),
+        "SELECT state FROM public.upload_session WHERE id = $1 AND tenant = $2 FOR UPDATE;",
+        {a.upload_id, a.tenant}));
+    if (!sess.tuples()) return R::fail(UploadError::Internal, "session lock failed: " + c.error());
+    if (sess.rows() == 0 || sess.get(0, 0) != "committing") {
+        return R::fail(UploadError::Conflict, "upload is not being committed");
+    }
+
+    if (a.create_file) {
+        // Name lock first, then the clash check under it. Two uploads of the
+        // same new name serialise here, and the second sees the first's row.
+        PgRes nl(exec_params(c.pg(), "SELECT pg_advisory_xact_lock(hashtextextended($1, 0));",
+                             {"fileengine:name:" + schema + ":" + a.parent_uid + "/" + a.name}));
+        if (!nl.tuples()) return R::fail(UploadError::Internal, "name lock failed: " + c.error());
+        PgRes clash(exec_params(c.pg(),
+            "SELECT uid FROM \"" + schema + "\".files WHERE COALESCE(parent_uid, '') = $1 "
+            "AND name = $2 AND deleted = FALSE LIMIT 1;",
+            {a.parent_uid, a.name}));
+        if (!clash.tuples()) return R::fail(UploadError::Internal, "name check failed: " + c.error());
+        if (clash.rows() > 0) return R::fail(UploadError::NameClash, clash.get(0, 0));
+    }
+
+    // The head lock, the same key insert_version takes.
+    PgRes hl(exec_params(c.pg(), "SELECT pg_advisory_xact_lock(hashtextextended($1, 0));",
+                         {head_lock_key(schema, a.file_uid)}));
+    if (!hl.tuples()) return R::fail(UploadError::Internal, "head lock failed: " + c.error());
+
+    if (a.create_file) {
+        // Same row shape create_file_with_acls writes. parent_uid is stored as
+        // given ('' for the root) to match what touch() stores.
+        PgRes f(exec_params(c.pg(),
+            "INSERT INTO \"" + schema + "\".files (uid, name, parent_uid, size, owner, permission_map, "
+            "is_container, deleted) VALUES ($1, $2, $3, $4, $5, $6, FALSE, FALSE);",
+            {a.file_uid, a.name, a.parent_uid, std::to_string(a.size), a.owner, std::to_string(a.permissions)}));
+        if (!f.command()) return R::fail(UploadError::Internal, "file insert failed: " + c.error());
+        const std::string acl_sql =
+            "INSERT INTO " + schema + ".acls (resource_uid, principal, principal_type, permissions, granted_by, effect) "
+            "VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6) "
+            "ON CONFLICT ON CONSTRAINT acls_principal_effect "
+            "DO UPDATE SET permissions = " + schema + ".acls.permissions | ($4::int), "
+            "              granted_by = NULLIF($5, ''), updated_at = CURRENT_TIMESTAMP;";
+        const std::string audit_sql =
+            "INSERT INTO " + schema + ".acl_audit "
+            "(resource_uid, principal, principal_type, action, permissions_before, permissions_after, performed_by) "
+            "VALUES ($1, $2, $3, $4, 0, $5, NULLIF($6, ''));";
+        for (const auto& g : a.grants) {
+            PgRes ar(exec_params(c.pg(), acl_sql,
+                {a.file_uid, g.principal, std::to_string(g.type), std::to_string(g.permissions),
+                 g.performed_by, std::to_string(g.effect)}));
+            if (!ar.command()) return R::fail(UploadError::Internal, "ACL insert failed: " + c.error());
+            // Non-fatal, as in create_file_with_acls — but run in a savepoint so
+            // a failure cannot abort the surrounding transaction.
+            c.cmd("SAVEPOINT acl_audit;");
+            PgRes au(exec_params(c.pg(), audit_sql,
+                {a.file_uid, g.principal, std::to_string(g.type), g.effect == 1 ? "grant_deny" : "grant",
+                 std::to_string(g.permissions), g.performed_by}));
+            c.cmd(au.command() ? "RELEASE SAVEPOINT acl_audit;" : "ROLLBACK TO SAVEPOINT acl_audit;");
+        }
+    } else {
+        PgRes ex(exec_params(c.pg(),
+            "SELECT is_container, deleted FROM \"" + schema + "\".files WHERE uid = $1;", {a.file_uid}));
+        if (!ex.tuples()) return R::fail(UploadError::Internal, "file read failed: " + c.error());
+        if (ex.rows() == 0) return R::fail(UploadError::NotFound, "the file no longer exists");
+        if (ex.get(0, 0) == "t") return R::fail(UploadError::BadRequest, "the target is a directory");
+        if (!a.if_match.empty()) {
+            PgRes head(exec_params(c.pg(),
+                "SELECT version_timestamp FROM \"" + schema + "\".versions WHERE file_uid = $1 "
+                "ORDER BY version_timestamp DESC LIMIT 1;", {a.file_uid}));
+            if (!head.tuples()) return R::fail(UploadError::Internal, "head read failed: " + c.error());
+            const std::string current = head.rows() ? head.get(0, 0) : "";
+            if (current != a.if_match) return R::fail(UploadError::HeadMoved, current);
+        }
+    }
+
+    // D1: chunked uploads are v2, never compressed. encrypted as the tenant
+    // writes. compressed = FALSE is the TRUTH here (not "permitted"): the
+    // sealer cannot compress.
+    PgRes v(exec_params(c.pg(),
+        "INSERT INTO \"" + schema + "\".versions (file_uid, version_timestamp, size, storage_path, revised_by, "
+        "compressed, encrypted, storage_format, key_id, declared_sha256) "
+        "VALUES ($1, $2, $3, $4, $5, FALSE, $6, 2, 0, NULLIF($7, '')) "
+        "ON CONFLICT (file_uid, version_timestamp) DO NOTHING RETURNING id;",
+        {a.file_uid, a.version_timestamp, std::to_string(a.size), a.storage_path, a.revised_by,
+         a.encrypted ? "true" : "false", a.declared_sha256}));
+    if (!v.tuples()) return R::fail(UploadError::Internal, "version insert failed: " + c.error());
+    if (v.rows() != 1) return R::fail(UploadError::Internal, "version " + a.version_timestamp + " already exists");
+
+    // Size and mtime follow put_stream: the file reports the content just written.
+    PgRes fu(exec_params(c.pg(),
+        "UPDATE \"" + schema + "\".files SET size = $2, updated_at = CURRENT_TIMESTAMP WHERE uid = $1;",
+        {a.file_uid, std::to_string(a.size)}));
+    if (!fu.command()) return R::fail(UploadError::Internal, "file update failed: " + c.error());
+    bump_ancestor_subtree_mtime(c.pg(), schema, a.file_uid, a.version_timestamp, a.revised_by);
+
+    PgRes del(exec_params(c.pg(), "DELETE FROM public.upload_session WHERE id = $1;", {a.upload_id}));
+    if (!del.command()) return R::fail(UploadError::Internal, "session delete failed: " + c.error());
+    if (!c.commit()) return R::fail(UploadError::Internal, "COMMIT failed: " + c.error());
+
+    UploadCommitResult out;
+    out.file_uid = a.file_uid;
+    out.version = a.version_timestamp;
+    out.created = a.create_file;
+    return R::success(out);
+}
+
+Result<void> Database::set_version_content_hash(const std::string& file_uid, const std::string& version_timestamp,
+                                                const std::string& sha256_hex, bool mismatch,
+                                                const std::string& tenant) {
+    UploadConn c(connection_pool_, acquire(DbOp::Write));
+    if (!c.ok()) return Result<void>::err("Failed to acquire database connection");
+    PgRes u(exec_params(c.pg(),
+        "UPDATE \"" + get_schema_prefix(tenant) + "\".versions SET content_sha256 = $3, "
+        "content_sha256_mismatch = $4 WHERE file_uid = $1 AND version_timestamp = $2;",
+        {file_uid, version_timestamp, sha256_hex, mismatch ? "true" : "false"}));
+    if (!u.command()) return Result<void>::err("content hash update failed: " + c.error());
+    return Result<void>::ok();
+}
+
+Result<IDatabase::VersionContentHash> Database::get_version_content_hash(const std::string& file_uid,
+                                                                         const std::string& version_timestamp,
+                                                                         const std::string& tenant) {
+    using R = Result<VersionContentHash>;
+    UploadConn c(connection_pool_, acquire(DbOp::Read));
+    if (!c.ok()) return R::err("Failed to acquire database connection");
+    PgRes r(exec_params(c.pg(),
+        "SELECT COALESCE(content_sha256, ''), COALESCE(declared_sha256, ''), content_sha256_mismatch FROM \"" +
+        get_schema_prefix(tenant) + "\".versions WHERE file_uid = $1 AND version_timestamp = $2;",
+        {file_uid, version_timestamp}));
+    if (!r.tuples()) return R::err("content hash read failed: " + c.error());
+    if (r.rows() == 0) return R::err("no such version");
+    VersionContentHash h;
+    h.sha256 = r.get(0, 0);
+    h.declared_sha256 = r.get(0, 1);
+    h.mismatch = r.get(0, 2) == "t";
+    return R::ok(h);
 }
 
 } // namespace fileengine

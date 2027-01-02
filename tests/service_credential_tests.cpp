@@ -190,6 +190,14 @@ static void test_methods_map_to_their_capability() {
         {"/fileengine_rpc.FileService/GetTenantStorage",         Capability::Admin},
         {"/fileengine_rpc.FileService/PurgeOldVersions",         Capability::Destroy},
         {"/fileengine_rpc.FileService/ListAccountabilityRecords", Capability::Accountability},
+        // Chunked uploads are writes end to end — including GetUpload, which
+        // only ever describes the caller's own write in progress. A read-only
+        // credential has no business holding a session open.
+        {"/fileengine_rpc.FileService/CreateUpload",             Capability::Write},
+        {"/fileengine_rpc.FileService/UploadPart",               Capability::Write},
+        {"/fileengine_rpc.FileService/GetUpload",                Capability::Write},
+        {"/fileengine_rpc.FileService/CompleteUpload",           Capability::Write},
+        {"/fileengine_rpc.FileService/AbortUpload",              Capability::Write},
     };
     for (const auto& c : cases) {
         Capability got;
