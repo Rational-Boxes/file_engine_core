@@ -14,6 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "fileengine/storage.h"
+#include "fileengine/chunked_upload.h"
 #include "fileengine/utils.h"
 #include <filesystem>
 #include <fstream>
@@ -237,6 +238,11 @@ Result<std::vector<std::string>> Storage::get_local_file_paths(const std::string
     try {
         for (const auto& entry : std::filesystem::recursive_directory_iterator(search_path)) {
             if (entry.is_regular_file()) {
+                // An in-progress chunked upload is not a version: its data file
+                // and the empty claim it holds must never be offered for
+                // backup (the callers copy what they find into a write-once
+                // bucket). chunked_upload.h.
+                if (upload_paths::is_upload_artifact(entry.path().string())) continue;
                 paths.push_back(entry.path().string());
             }
         }

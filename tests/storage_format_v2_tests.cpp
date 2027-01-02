@@ -1006,6 +1006,187 @@ static void test_large_payload() {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// BlockSealer — out-of-order sealing for chunked uploads
+// (PROPOSAL_chunked_uploads.md §4.2, D1: uncompressed, written in place)
+// ---------------------------------------------------------------------------
+
+// Seal every block of `plain` in the ORDER given, write each at its arithmetic
+// offset, then append the tail. This is exactly what the upload path does.
+static std::vector<uint8_t> seal_in_order(const BlockSealer& s, const std::vector<uint8_t>& plain,
+                                          const std::vector<uint32_t>& order) {
+    std::vector<uint8_t> blob(s.stored_size(), 0xEE);   // garbage where nothing is written
+    const auto& h = s.header_bytes();
+    std::copy(h.begin(), h.end(), blob.begin());
+    for (uint32_t i : order) {
+        const uint64_t poff = static_cast<uint64_t>(i) * s.block_size();
+        std::vector<uint8_t> sealed;
+        CHECK_STATUS(s.seal_block(i, plain.data() + poff, s.block_plaintext_len(i), sealed),
+                     Status::Ok, "seal block");
+        CHECK(sealed.size() == s.block_stored_len(i), "sealed length is the arithmetic one");
+        std::copy(sealed.begin(), sealed.end(), blob.begin() + s.block_stored_offset(i));
+    }
+    std::vector<uint8_t> tail;
+    CHECK_STATUS(s.tail(tail), Status::Ok, "tail");
+    CHECK(s.tail_offset() + tail.size() == s.stored_size(), "tail fills the rest exactly");
+    std::copy(tail.begin(), tail.end(), blob.begin() + s.tail_offset());
+    return blob;
+}
+
+static std::vector<uint32_t> reversed(uint32_t n) {
+    std::vector<uint32_t> v;
+    for (uint32_t i = n; i-- > 0;) v.push_back(i);
+    return v;
+}
+
+static void test_sealer_roundtrip_out_of_order() {
+    std::cout << "sealer: blocks sealed out of order read back as one ordinary v2 blob..." << std::endl;
+    const uint32_t block = 4096;
+    for (bool enc : {true, false}) {
+        for (size_t n : {size_t(0), size_t(1), size_t(block - 1), size_t(block), size_t(block + 1),
+                         size_t(block * 3), size_t(block * 5 + 77)}) {
+            auto plain = noise(n, n + 1);
+            BlockSealer s(KEY, ident(), n, opts(block, enc, false));
+            CHECK_STATUS(s.error(), Status::Ok, "sealer constructs");
+            CHECK(s.block_count() == (n == 0 ? 1u : static_cast<uint32_t>((n + block - 1) / block)),
+                  "block count: an empty payload is one empty final block, as Writer");
+            auto blob = seal_in_order(s, plain, reversed(s.block_count()));
+            std::vector<uint8_t> out;
+            CHECK_STATUS(decode(blob, KEY, ident(), out), Status::Ok, "decode sealed blob");
+            CHECK(out == plain, "content round-trips");
+            Reader r;
+            CHECK_STATUS(r.open([&blob](uint64_t off, size_t len, uint8_t* dst) {
+                             if (off + len > blob.size()) return false;
+                             std::memcpy(dst, blob.data() + off, len);
+                             return true;
+                         }, blob.size(), KEY, ident()), Status::Ok, "open");
+            CHECK(!r.header().compressed(), "never compressed (D1)");
+            if (enc) CHECK(r.header().uniform(), "encrypted + uncompressed is uniform-stored-length");
+        }
+    }
+}
+
+static void test_sealer_ranges() {
+    std::cout << "sealer: ranged reads over a sealed blob..." << std::endl;
+    const uint32_t block = 4096;
+    const size_t n = block * 7 + 1234;
+    auto plain = noise(n, 99);
+    BlockSealer s(KEY, ident(), n, opts(block, true, false));
+    auto blob = seal_in_order(s, plain, {3, 0, 7, 1, 6, 2, 5, 4});
+    for (uint64_t off : {0ull, 1ull, 4095ull, 4096ull, 20000ull, 28000ull}) {
+        std::vector<uint8_t> got;
+        CHECK_STATUS(decode_range(blob, KEY, ident(), off, 5000, got), Status::Ok, "range");
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(5000, n - off));
+        CHECK(got.size() == want && std::equal(got.begin(), got.end(), plain.begin() + off),
+              "range content");
+    }
+}
+
+static void test_sealer_resume_from_header() {
+    std::cout << "sealer: a second sealer built from the persisted header continues the same blob..." << std::endl;
+    // Parts of one upload can arrive at different core processes (a restart
+    // mid-upload): the salt and header are persisted with the session and a
+    // later sealer must produce blocks that verify alongside the first's.
+    const uint32_t block = 4096;
+    const size_t n = block * 4 + 10;
+    auto plain = noise(n, 5);
+    BlockSealer a(KEY, ident(), n, opts(block, true, false));
+    BlockSealer b(KEY, ident(), n, a.header_bytes(), opts(block, true, false));
+    CHECK_STATUS(b.error(), Status::Ok, "resume constructs");
+    CHECK(b.header_bytes() == a.header_bytes(), "same header");
+    std::vector<uint8_t> blob(a.stored_size());
+    std::copy(a.header_bytes().begin(), a.header_bytes().end(), blob.begin());
+    for (uint32_t i = 0; i < a.block_count(); ++i) {
+        const BlockSealer& s = (i % 2) ? b : a;
+        std::vector<uint8_t> sealed;
+        CHECK_STATUS(s.seal_block(i, plain.data() + i * block, s.block_plaintext_len(i), sealed),
+                     Status::Ok, "seal");
+        std::copy(sealed.begin(), sealed.end(), blob.begin() + s.block_stored_offset(i));
+    }
+    std::vector<uint8_t> tail;
+    CHECK_STATUS(b.tail(tail), Status::Ok, "tail from the resumed sealer");
+    std::copy(tail.begin(), tail.end(), blob.begin() + b.tail_offset());
+    std::vector<uint8_t> out;
+    CHECK_STATUS(decode(blob, KEY, ident(), out), Status::Ok, "decode");
+    CHECK(out == plain, "mixed sealers round-trip");
+
+    // A header belonging to another version must not be adopted.
+    BlockSealer other(KEY, ident("other-uid"), n, a.header_bytes(), opts(block, true, false));
+    CHECK_STATUS(other.error(), Status::IdentityMismatch, "foreign header refused");
+    // Nor one declaring compression (this path never compresses).
+    std::vector<uint8_t> hacked = a.header_bytes();
+    hacked[6] |= static_cast<uint8_t>(kCapCompressedBlocks);   // required_caps low byte
+    BlockSealer comp(KEY, ident(), n, hacked, opts(block, true, false));
+    CHECK(comp.error().status != Status::Ok, "a compressed header is refused");
+}
+
+static void test_sealer_refuses_misuse() {
+    std::cout << "sealer: wrong lengths, indices and keys are refused..." << std::endl;
+    const uint32_t block = 4096;
+    const size_t n = block * 2 + 5;
+    auto plain = noise(n, 3);
+    BlockSealer s(KEY, ident(), n, opts(block, true, false));
+    std::vector<uint8_t> out;
+    CHECK(s.seal_block(0, plain.data(), block - 1, out).status != Status::Ok,
+          "a short middle block is refused");
+    CHECK(s.seal_block(2, plain.data(), block, out).status != Status::Ok,
+          "a final block longer than the remainder is refused");
+    CHECK(s.seal_block(3, plain.data(), 1, out).status != Status::Ok, "an index past the end is refused");
+    BlockSealer bad("00", ident(), n, opts(block, true, false));
+    CHECK_STATUS(bad.error(), Status::BadKey, "a short key is refused");
+}
+
+static void test_sealer_output_is_replaced_not_appended() {
+    std::cout << "sealer: seal_block REPLACES its output (a reused buffer must not grow)..." << std::endl;
+    // The upload path reuses one buffer for every block of a part. gcm_seal
+    // appends (Writer relies on that), so a sealer that did not clear first
+    // wrote the PREVIOUS block's ciphertext into each slot — caught live with
+    // 8 MiB parts, invisible with one block per part.
+    const uint32_t block = 4096;
+    const size_t n = block * 4 + 9;
+    auto plain = noise(n, 17);
+    for (bool enc : {true, false}) {
+        BlockSealer s(KEY, ident(), n, opts(block, enc, false));
+        std::vector<uint8_t> blob(s.stored_size());
+        std::copy(s.header_bytes().begin(), s.header_bytes().end(), blob.begin());
+        std::vector<uint8_t> reused = {1, 2, 3};   // stale contents, too
+        for (uint32_t i = 0; i < s.block_count(); ++i) {
+            CHECK_STATUS(s.seal_block(i, plain.data() + i * block, s.block_plaintext_len(i), reused),
+                         Status::Ok, "seal into a reused buffer");
+            CHECK(reused.size() == s.block_stored_len(i), "the output is exactly one block");
+            std::copy(reused.begin(), reused.end(), blob.begin() + s.block_stored_offset(i));
+        }
+        std::vector<uint8_t> tail = {9, 9};
+        CHECK_STATUS(s.tail(tail), Status::Ok, "tail into a reused buffer");
+        CHECK(s.tail_offset() + tail.size() == s.stored_size(), "tail is replaced too");
+        std::copy(tail.begin(), tail.end(), blob.begin() + s.tail_offset());
+        std::vector<uint8_t> out;
+        CHECK_STATUS(decode(blob, KEY, ident(), out), Status::Ok, "decode");
+        CHECK(out == plain, "round-trips with a reused buffer");
+    }
+}
+
+static void test_sealer_detects_misplacement() {
+    std::cout << "sealer: a block written at another block's offset fails authentication..." << std::endl;
+    const uint32_t block = 4096;
+    const size_t n = block * 3;
+    auto plain = noise(n, 11);
+    BlockSealer s(KEY, ident(), n, opts(block, true, false));
+    auto blob = seal_in_order(s, plain, {0, 1, 2});
+    // Swap blocks 0 and 1 on disk — what a part written to the wrong offset would do.
+    const uint64_t o0 = s.block_stored_offset(0), o1 = s.block_stored_offset(1);
+    const size_t len = s.block_stored_len(0);
+    std::vector<uint8_t> tmp(blob.begin() + o0, blob.begin() + o0 + len);
+    std::copy(blob.begin() + o1, blob.begin() + o1 + len, blob.begin() + o0);
+    std::copy(tmp.begin(), tmp.end(), blob.begin() + o1);
+    std::vector<uint8_t> out;
+    CHECK_STATUS(decode(blob, KEY, ident(), out), Status::BadBlock, "swapped blocks are detected");
+    // A part never written leaves garbage, which must not read as content either.
+    auto holey = seal_in_order(s, plain, {0, 2});
+    CHECK_STATUS(decode(holey, KEY, ident(), out), Status::BadBlock, "an unwritten block is detected");
+}
+
 int main() {
     test_roundtrip_matrix();
     test_compression_actually_happens();
@@ -1036,6 +1217,12 @@ int main() {
     test_identity_edge_lengths();
     test_status_names_are_total();
     test_large_payload();
+    test_sealer_roundtrip_out_of_order();
+    test_sealer_ranges();
+    test_sealer_resume_from_header();
+    test_sealer_refuses_misuse();
+    test_sealer_detects_misplacement();
+    test_sealer_output_is_replaced_not_appended();
     std::cout << "storage_format_v2_tests: all passed (" << g_checks << " checks)" << std::endl;
     return 0;
 }

@@ -221,6 +221,23 @@ public:
                                    const fileengine_rpc::GetFileRequest* request,
                                    grpc::ServerWriter<fileengine_rpc::GetFileResponse>* writer) override;
 
+    // Chunked, resumable uploads (PROPOSAL_chunked_uploads.md).
+    grpc::Status CreateUpload(grpc::ServerContext* context,
+                              const fileengine_rpc::CreateUploadRequest* request,
+                              fileengine_rpc::UploadSessionResponse* response) override;
+    grpc::Status UploadPart(grpc::ServerContext* context,
+                            grpc::ServerReader<fileengine_rpc::UploadPartRequest>* reader,
+                            fileengine_rpc::UploadPartResponse* response) override;
+    grpc::Status GetUpload(grpc::ServerContext* context,
+                           const fileengine_rpc::GetUploadRequest* request,
+                           fileengine_rpc::UploadSessionResponse* response) override;
+    grpc::Status CompleteUpload(grpc::ServerContext* context,
+                                const fileengine_rpc::CompleteUploadRequest* request,
+                                fileengine_rpc::CompleteUploadResponse* response) override;
+    grpc::Status AbortUpload(grpc::ServerContext* context,
+                             const fileengine_rpc::AbortUploadRequest* request,
+                             fileengine_rpc::AbortUploadResponse* response) override;
+
     // Administrative operations
     grpc::Status GetStorageUsage(grpc::ServerContext* context,
                                 const fileengine_rpc::StorageUsageRequest* request,

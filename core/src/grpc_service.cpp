@@ -2193,7 +2193,15 @@ grpc::Status GRPCFileService::StreamFileUpload(grpc::ServerContext* context,
             out.assign(d.begin(), d.end());
             return true;
         }
-        if (!reader->Read(&msg)) return false;
+        if (!reader->Read(&msg)) {
+            // Read() is false both when the client finished (WritesDone) and
+            // when it went away. Only the first is an ending. Treating a
+            // cancelled or broken stream as complete used to commit whatever
+            // had arrived as the file's new CURRENT version — a closed browser
+            // tab could replace a good file with its first few megabytes.
+            if (context->IsCancelled()) throw std::runtime_error("upload cancelled by the client");
+            return false;
+        }
         const std::string& d = msg.data();
         out.assign(d.begin(), d.end());
         return true;
@@ -3085,6 +3093,234 @@ grpc::Status GRPCFileService::ListClaims(grpc::ServerContext* context,
     for (const auto& c : result.value) {
         response->add_claims(c);
     }
+    return grpc::Status::OK;
+}
+
+
+// ===========================================================================
+// Chunked, resumable uploads (PROPOSAL_chunked_uploads.md)
+// ===========================================================================
+
+namespace {
+fileengine_rpc::UploadErrorCode to_rpc(UploadError e) {
+    switch (e) {
+        case UploadError::None: return fileengine_rpc::UPLOAD_OK;
+        case UploadError::NotFound: return fileengine_rpc::UPLOAD_NOT_FOUND;
+        case UploadError::BadRequest: return fileengine_rpc::UPLOAD_BAD_REQUEST;
+        case UploadError::PermissionDenied: return fileengine_rpc::UPLOAD_PERMISSION_DENIED;
+        case UploadError::TooLarge: return fileengine_rpc::UPLOAD_TOO_LARGE;
+        case UploadError::InflightExceeded: return fileengine_rpc::UPLOAD_INFLIGHT_EXCEEDED;
+        case UploadError::TooManySessions: return fileengine_rpc::UPLOAD_TOO_MANY_SESSIONS;
+        case UploadError::InsufficientStorage: return fileengine_rpc::UPLOAD_INSUFFICIENT_STORAGE;
+        case UploadError::Conflict: return fileengine_rpc::UPLOAD_CONFLICT;
+        case UploadError::HeadMoved: return fileengine_rpc::UPLOAD_HEAD_MOVED;
+        case UploadError::NameClash: return fileengine_rpc::UPLOAD_NAME_CLASH;
+        case UploadError::Unavailable: return fileengine_rpc::UPLOAD_UNAVAILABLE;
+        case UploadError::Internal: return fileengine_rpc::UPLOAD_INTERNAL;
+    }
+    return fileengine_rpc::UPLOAD_INTERNAL;
+}
+
+void fill_session(const UploadSession& s, fileengine_rpc::UploadSessionResponse* r) {
+    r->set_upload_id(s.id);
+    r->set_file_uid(s.file_uid);
+    r->set_creates_file(s.create_file);
+    r->set_size(static_cast<int64_t>(s.declared_size));
+    r->set_part_size(static_cast<int64_t>(s.part_size));
+    r->set_part_count(static_cast<int32_t>(s.part_count()));
+    r->set_block_size(static_cast<int32_t>(s.block_size));
+    r->set_expires_at(s.expires_at);
+    r->set_state(s.state);
+    r->set_bytes_received(static_cast<int64_t>(s.bytes_received));
+    r->set_version(s.version_timestamp);
+}
+
+template <typename Resp>
+void set_failure(Resp* r, UploadError code, const std::string& error) {
+    r->set_success(false);
+    r->set_code(to_rpc(code));
+    r->set_error(error);
+}
+} // namespace
+
+grpc::Status GRPCFileService::CreateUpload(grpc::ServerContext* context,
+                                           const fileengine_rpc::CreateUploadRequest* request,
+                                           fileengine_rpc::UploadSessionResponse* response) {
+    (void)context;
+    if (auto denied = service_auth_guard(); !denied.ok()) return denied;
+    if (is_server_in_readonly_mode()) {
+        set_failure(response, UploadError::Unavailable, "Server is in read-only mode due to database disconnection");
+        return grpc::Status::OK;
+    }
+    const std::string tenant = get_tenant_from_auth_context(request->auth());
+    const std::string user = get_user_from_auth_context(request->auth());
+    const std::vector<std::string> roles = get_roles_from_auth_context(request->auth());
+    if (request->size() < 0) {
+        set_failure(response, UploadError::BadRequest, "size must not be negative");
+        return grpc::Status::OK;
+    }
+    CreateUploadRequest req;
+    req.target_file_uid = request->file_uid();
+    req.parent_uid = canonical_uid(request->parent_uid());
+    req.name = request->name();
+    req.size = static_cast<uint64_t>(request->size());
+    req.sha256 = request->sha256();
+    req.if_match = request->if_match();
+    req.part_size = request->part_size() > 0 ? static_cast<uint64_t>(request->part_size()) : 0;
+    req.replace = !request->no_replace();
+    auto r = filesystem_->create_upload(req, user, roles, tenant);
+    if (!r.ok()) {
+        set_failure(response, r.code, r.error);
+        if (r.code == UploadError::PermissionDenied) {
+            emit_mutate_audit(tenant, "write", AuditOutcome::Denied, user, roles,
+                              req.target_file_uid.empty() ? req.parent_uid : req.target_file_uid,
+                              req.target_file_uid.empty() ? AuditTargetType::Dir : AuditTargetType::File,
+                              "{\"method\":\"chunked\",\"stage\":\"create\"}");
+        }
+        return grpc::Status::OK;
+    }
+    response->set_success(true);
+    response->set_code(fileengine_rpc::UPLOAD_OK);
+    fill_session(r.value, response);
+    return grpc::Status::OK;
+}
+
+grpc::Status GRPCFileService::UploadPart(grpc::ServerContext* context,
+                                         grpc::ServerReader<fileengine_rpc::UploadPartRequest>* reader,
+                                         fileengine_rpc::UploadPartResponse* response) {
+    (void)context;
+    if (auto denied = service_auth_guard(); !denied.ok()) return denied;
+    if (is_server_in_readonly_mode()) {
+        set_failure(response, UploadError::Unavailable, "Server is in read-only mode due to database disconnection");
+        return grpc::Status::OK;
+    }
+    fileengine_rpc::UploadPartRequest first;
+    if (!reader->Read(&first)) {
+        set_failure(response, UploadError::BadRequest, "no part data received");
+        return grpc::Status::OK;
+    }
+    // Streamed messages are read here, not by the interceptor, so the
+    // tenant-name rule is applied here (as StreamFileUpload does).
+    if (auto bad = check_request_tenants(first); !bad.ok()) return bad;
+    if (first.upload_id().empty() || first.part_number() < 0) {
+        set_failure(response, UploadError::BadRequest, "upload_id and part_number are required");
+        return grpc::Status::OK;
+    }
+    const std::string tenant = get_tenant_from_auth_context(first.auth());
+    const std::string user = get_user_from_auth_context(first.auth());
+    bool first_pending = true;
+    fileengine_rpc::UploadPartRequest msg;
+    auto next_chunk = [&](std::vector<uint8_t>& out) -> bool {
+        out.clear();
+        if (first_pending) {
+            first_pending = false;
+            const std::string& d = first.data();
+            out.assign(d.begin(), d.end());
+            return true;
+        }
+        if (!reader->Read(&msg)) return false;
+        const std::string& d = msg.data();
+        out.assign(d.begin(), d.end());
+        return true;
+    };
+    const uint32_t n = static_cast<uint32_t>(first.part_number());
+    auto r = filesystem_->upload_part(first.upload_id(), n, next_chunk, first.sha256(), user, tenant);
+    response->set_part_number(first.part_number());
+    if (!r.ok()) {
+        set_failure(response, r.code, r.error);
+        return grpc::Status::OK;
+    }
+    response->set_success(true);
+    response->set_code(fileengine_rpc::UPLOAD_OK);
+    response->set_size(static_cast<int64_t>(r.value.plaintext_len));
+    response->set_sha256(r.value.sha256);
+    return grpc::Status::OK;
+}
+
+grpc::Status GRPCFileService::GetUpload(grpc::ServerContext* context,
+                                        const fileengine_rpc::GetUploadRequest* request,
+                                        fileengine_rpc::UploadSessionResponse* response) {
+    (void)context;
+    if (auto denied = service_auth_guard(); !denied.ok()) return denied;
+    const std::string tenant = get_tenant_from_auth_context(request->auth());
+    const std::string user = get_user_from_auth_context(request->auth());
+    auto r = filesystem_->get_upload(request->upload_id(), user, tenant);
+    if (!r.ok()) {
+        set_failure(response, r.code, r.error);
+        return grpc::Status::OK;
+    }
+    response->set_success(true);
+    response->set_code(fileengine_rpc::UPLOAD_OK);
+    fill_session(r.value.session, response);
+    for (const auto& p : r.value.parts) {
+        auto* pi = response->add_parts();
+        pi->set_part_number(static_cast<int32_t>(p.n));
+        pi->set_size(static_cast<int64_t>(p.plaintext_len));
+        pi->set_sha256(p.sha256);
+    }
+    return grpc::Status::OK;
+}
+
+grpc::Status GRPCFileService::CompleteUpload(grpc::ServerContext* context,
+                                             const fileengine_rpc::CompleteUploadRequest* request,
+                                             fileengine_rpc::CompleteUploadResponse* response) {
+    (void)context;
+    if (auto denied = service_auth_guard(); !denied.ok()) return denied;
+    if (is_server_in_readonly_mode()) {
+        set_failure(response, UploadError::Unavailable, "Server is in read-only mode due to database disconnection");
+        return grpc::Status::OK;
+    }
+    const std::string tenant = get_tenant_from_auth_context(request->auth());
+    const std::string user = get_user_from_auth_context(request->auth());
+    const std::vector<std::string> roles = get_roles_from_auth_context(request->auth());
+    // The part count goes into the audit detail; read it before the commit
+    // deletes the session.
+    auto before = filesystem_->get_upload(request->upload_id(), user, tenant);
+    const uint32_t parts = before.ok() ? before.value.session.part_count() : 0;
+    const uint64_t bytes = before.ok() ? before.value.session.declared_size : 0;
+    const std::string target = before.ok() ? before.value.session.file_uid : "";
+    CompleteUploadOptions opts;
+    opts.replace = !request->no_replace();
+    opts.ignore_if_match = request->ignore_if_match();
+    auto r = filesystem_->complete_upload(request->upload_id(), opts, user, roles, tenant);
+    // ONE file.write per upload, at commit — never one per part. References the
+    // file by uid only (the name is content-grade PII).
+    const std::string detail = "{\"method\":\"chunked\",\"parts\":" + std::to_string(parts) +
+                               ",\"bytes\":" + std::to_string(bytes) +
+                               (r.ok() && r.value.reencoded ? ",\"reencoded\":true" : "") + "}";
+    if (!r.ok()) {
+        set_failure(response, r.code, r.error);
+        if (before.ok() && (r.code == UploadError::PermissionDenied || r.code == UploadError::Internal)) {
+            emit_mutate_audit(tenant, "write",
+                              r.code == UploadError::PermissionDenied ? AuditOutcome::Denied : AuditOutcome::Error,
+                              user, roles, target, AuditTargetType::File, detail);
+        }
+        return grpc::Status::OK;
+    }
+    response->set_success(true);
+    response->set_code(fileengine_rpc::UPLOAD_OK);
+    response->set_file_uid(r.value.file_uid);
+    response->set_version(r.value.version);
+    response->set_created(r.value.created);
+    response->set_reencoded(r.value.reencoded);
+    emit_mutate_audit(tenant, "write", AuditOutcome::Ok, user, roles, r.value.file_uid, AuditTargetType::File, detail);
+    return grpc::Status::OK;
+}
+
+grpc::Status GRPCFileService::AbortUpload(grpc::ServerContext* context,
+                                          const fileengine_rpc::AbortUploadRequest* request,
+                                          fileengine_rpc::AbortUploadResponse* response) {
+    (void)context;
+    if (auto denied = service_auth_guard(); !denied.ok()) return denied;
+    const std::string tenant = get_tenant_from_auth_context(request->auth());
+    const std::string user = get_user_from_auth_context(request->auth());
+    auto r = filesystem_->abort_upload(request->upload_id(), user, tenant);
+    if (!r.ok()) {
+        set_failure(response, r.code, r.error);
+        return grpc::Status::OK;
+    }
+    response->set_success(true);
+    response->set_code(fileengine_rpc::UPLOAD_OK);
     return grpc::Status::OK;
 }
 

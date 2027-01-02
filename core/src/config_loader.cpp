@@ -71,6 +71,16 @@ NumericRange range_for(const std::string& key) {
         {"FILEENGINE_AUDIT_STREAM_MAXLEN", {1, LLONG_MAX}},
         // A zero-capacity outbox drops every event.
         {"FILEENGINE_EVENTS_OUTBOX_CAPACITY", {1, LLONG_MAX}},
+        // Chunked uploads. A part over 512 MiB defeats the point of parts; a
+        // floor over 90% would refuse every upload; a TTL under a minute
+        // expires sessions between two parts.
+        {"FILEENGINE_UPLOAD_PART_SIZE_MB", {1, 512}},
+        {"FILEENGINE_UPLOAD_MAX_FILE_MB", {1, static_cast<long long>(SIZE_MAX >> 21)}},
+        {"FILEENGINE_UPLOAD_MAX_INFLIGHT_MB_PER_USER", {1, static_cast<long long>(SIZE_MAX >> 21)}},
+        {"FILEENGINE_UPLOAD_MAX_OPEN_SESSIONS_PER_USER", {1, 100000}},
+        {"FILEENGINE_UPLOAD_DISK_FLOOR_MB", {0, static_cast<long long>(SIZE_MAX >> 21)}},
+        {"FILEENGINE_UPLOAD_DISK_FLOOR_PERCENT", {0, 90}},
+        {"FILEENGINE_UPLOAD_SESSION_TTL_SECONDS", {60, 30LL * 24 * 3600}},
     };
     auto it = ranges.find(key);
     return it != ranges.end() ? it->second : NumericRange{LLONG_MIN, LLONG_MAX};
@@ -185,6 +195,15 @@ static void apply_events_config(const std::map<std::string, std::string>& vars, 
     if (auto v = get("FILEENGINE_AUDIT_ACCESS_MODE")) config.audit_access_mode = *v;
     if (auto v = get("FILEENGINE_AUDIT_HIDDEN_CHILDREN")) config.audit_hidden_children = (*v == "true" || *v == "1");
     if (auto v = get("FILEENGINE_ROLE_TABLE_WRITES")) config.role_table_writes = (*v == "true" || *v == "1");
+
+    // Chunked upload limits (PROPOSAL_chunked_uploads.md §10).
+    if (auto v = get("FILEENGINE_UPLOAD_PART_SIZE_MB")) config.upload_part_size_mb = cfg_ll("FILEENGINE_UPLOAD_PART_SIZE_MB", *v);
+    if (auto v = get("FILEENGINE_UPLOAD_MAX_FILE_MB")) config.upload_max_file_mb = cfg_ll("FILEENGINE_UPLOAD_MAX_FILE_MB", *v);
+    if (auto v = get("FILEENGINE_UPLOAD_MAX_INFLIGHT_MB_PER_USER")) config.upload_max_inflight_mb_per_user = cfg_ll("FILEENGINE_UPLOAD_MAX_INFLIGHT_MB_PER_USER", *v);
+    if (auto v = get("FILEENGINE_UPLOAD_MAX_OPEN_SESSIONS_PER_USER")) config.upload_max_open_sessions_per_user = cfg_int("FILEENGINE_UPLOAD_MAX_OPEN_SESSIONS_PER_USER", *v);
+    if (auto v = get("FILEENGINE_UPLOAD_DISK_FLOOR_MB")) config.upload_disk_floor_mb = cfg_ll("FILEENGINE_UPLOAD_DISK_FLOOR_MB", *v);
+    if (auto v = get("FILEENGINE_UPLOAD_DISK_FLOOR_PERCENT")) config.upload_disk_floor_percent = cfg_int("FILEENGINE_UPLOAD_DISK_FLOOR_PERCENT", *v);
+    if (auto v = get("FILEENGINE_UPLOAD_SESSION_TTL_SECONDS")) config.upload_session_ttl_seconds = cfg_ll("FILEENGINE_UPLOAD_SESSION_TTL_SECONDS", *v);
 }
 
 std::map<std::string, std::string> ConfigLoader::parse_env_file(const std::string& filepath) {
@@ -569,7 +588,12 @@ Config ConfigLoader::load_from_env() {
                                 "FILEENGINE_AUDIT_STREAM_MAXLEN", "FILEENGINE_AUDIT_WAL_PATH",
                                 "FILEENGINE_AUDIT_ACCESS_MODE",
                                 "FILEENGINE_AUDIT_HIDDEN_CHILDREN",
-                                "FILEENGINE_ROLE_TABLE_WRITES"}) {
+                                "FILEENGINE_ROLE_TABLE_WRITES",
+                                "FILEENGINE_UPLOAD_PART_SIZE_MB", "FILEENGINE_UPLOAD_MAX_FILE_MB",
+                                "FILEENGINE_UPLOAD_MAX_INFLIGHT_MB_PER_USER",
+                                "FILEENGINE_UPLOAD_MAX_OPEN_SESSIONS_PER_USER",
+                                "FILEENGINE_UPLOAD_DISK_FLOOR_MB", "FILEENGINE_UPLOAD_DISK_FLOOR_PERCENT",
+                                "FILEENGINE_UPLOAD_SESSION_TTL_SECONDS"}) {
             const char* v = std::getenv(key);
             if (v && *v) ev[key] = v;
         }
@@ -1048,6 +1072,13 @@ Config ConfigLoader::load_config(int argc, char* argv[]) {
     if (env_has("FILEENGINE_AUDIT_ACCESS_MODE")) config.audit_access_mode = env_config.audit_access_mode;
     if (env_has("FILEENGINE_AUDIT_HIDDEN_CHILDREN")) config.audit_hidden_children = env_config.audit_hidden_children;
     if (env_has("FILEENGINE_ROLE_TABLE_WRITES")) config.role_table_writes = env_config.role_table_writes;
+    if (env_has("FILEENGINE_UPLOAD_PART_SIZE_MB")) config.upload_part_size_mb = env_config.upload_part_size_mb;
+    if (env_has("FILEENGINE_UPLOAD_MAX_FILE_MB")) config.upload_max_file_mb = env_config.upload_max_file_mb;
+    if (env_has("FILEENGINE_UPLOAD_MAX_INFLIGHT_MB_PER_USER")) config.upload_max_inflight_mb_per_user = env_config.upload_max_inflight_mb_per_user;
+    if (env_has("FILEENGINE_UPLOAD_MAX_OPEN_SESSIONS_PER_USER")) config.upload_max_open_sessions_per_user = env_config.upload_max_open_sessions_per_user;
+    if (env_has("FILEENGINE_UPLOAD_DISK_FLOOR_MB")) config.upload_disk_floor_mb = env_config.upload_disk_floor_mb;
+    if (env_has("FILEENGINE_UPLOAD_DISK_FLOOR_PERCENT")) config.upload_disk_floor_percent = env_config.upload_disk_floor_percent;
+    if (env_has("FILEENGINE_UPLOAD_SESSION_TTL_SECONDS")) config.upload_session_ttl_seconds = env_config.upload_session_ttl_seconds;
     // Without this line the value is read by load_from_env() and then dropped:
     // the merge below is field-by-field, so a key added to the loader and not to
     // the merge is silently lost. That is how erasure ran with no participants

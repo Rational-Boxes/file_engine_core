@@ -210,6 +210,13 @@ const std::map<std::string, Capability>& method_map() {
         {"MakeDirectory",             Capability::Write},
         {"PutFile",                   Capability::Write},
         {"StreamFileUpload",          Capability::Write},
+        // Chunked uploads (PROPOSAL_chunked_uploads.md): all Write, GetUpload
+        // included — it only describes the caller's own write in progress.
+        {"CreateUpload",              Capability::Write},
+        {"UploadPart",                Capability::Write},
+        {"GetUpload",                 Capability::Write},
+        {"CompleteUpload",            Capability::Write},
+        {"AbortUpload",               Capability::Write},
         {"Rename",                    Capability::Write},
         {"Move",                      Capability::Write},
         {"Copy",                      Capability::Write},

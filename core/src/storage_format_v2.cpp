@@ -510,6 +510,200 @@ Error Writer::finish() {
     return ok();
 }
 
+
+// ---------------------------------------------------------------------------
+// BlockSealer
+// ---------------------------------------------------------------------------
+
+struct BlockSealer::Impl {
+    std::vector<uint8_t> key;
+    VersionIdentity id;
+    Header header;
+    std::vector<uint8_t> header_bytes;
+    bool encrypt = true;
+    uint64_t plaintext_size = 0;
+    uint32_t block_count = 1;
+    Error fault = ok();
+
+    size_t tag() const { return encrypt ? kTagSize : 0; }
+    size_t plain_len(uint32_t i) const {
+        if (i + 1 < block_count) return header.block_size;
+        return static_cast<size_t>(plaintext_size - static_cast<uint64_t>(i) * header.block_size);
+    }
+    uint64_t stored_offset(uint32_t i) const {
+        // Every block before `i` is full: arithmetic, with no index (D1).
+        return header_bytes.size() +
+               static_cast<uint64_t>(i) * (static_cast<uint64_t>(header.block_size) + tag());
+    }
+
+    void init_counts(uint64_t n) {
+        plaintext_size = n;
+        const uint64_t bs = header.block_size;
+        const uint64_t blocks = n == 0 ? 1 : (n + bs - 1) / bs;
+        if (blocks > 0xFFFFFFFEull) {   // 0xFFFFFFFF is the trailer's nonce index
+            fault = err(Status::Internal, "payload needs more blocks than the format allows");
+            return;
+        }
+        block_count = static_cast<uint32_t>(blocks);
+    }
+};
+
+BlockSealer::BlockSealer(const std::string& key, const VersionIdentity& id,
+                         uint64_t plaintext_size, const Options& opts)
+    : impl_(new Impl()) {
+    impl_->id = id;
+    impl_->encrypt = opts.encrypt;
+    impl_->header.block_size = opts.block_size ? opts.block_size : kDefaultBlockSize;
+    impl_->header.key_id = opts.key_id;
+    impl_->header.required_caps = kCapIdentity;
+    if (opts.encrypt) impl_->header.required_caps |= kCapEncrypted;
+    impl_->header.file_uid = id.file_uid;
+    impl_->header.version_timestamp = id.version_timestamp;
+    if (opts.encrypt) {
+        impl_->key = key_to_bytes(key);
+        if (impl_->key.size() != 32) {
+            impl_->fault = err(Status::BadKey, "AES-256 needs a 32-byte key");
+            return;
+        }
+        // SR-23: fresh per write — and an upload is ONE write, however many
+        // processes seal its parts, so this is the only place a salt is drawn.
+        if (RAND_bytes(impl_->header.salt, static_cast<int>(kSaltSize)) != 1) {
+            impl_->fault = err(Status::Internal, "RAND_bytes failed");
+            return;
+        }
+    }
+    serialize_header(impl_->header, impl_->header_bytes);
+    impl_->init_counts(plaintext_size);
+}
+
+BlockSealer::BlockSealer(const std::string& key, const VersionIdentity& id,
+                         uint64_t plaintext_size, const std::vector<uint8_t>& header_bytes,
+                         const Options& opts)
+    : impl_(new Impl()) {
+    impl_->id = id;
+    impl_->encrypt = opts.encrypt;
+    Header h;
+    auto e = parse_header(header_bytes.data(), header_bytes.size(), h);
+    if (e) { impl_->fault = e; return; }
+    if (!h.has_identity()) {
+        impl_->fault = err(Status::UnsupportedCapability, "persisted header has no identity block");
+        return;
+    }
+    size_t used = 0;
+    e = parse_identity(header_bytes.data() + kHeaderSize, header_bytes.size() - kHeaderSize, h, used);
+    if (e) { impl_->fault = e; return; }
+    if (kHeaderSize + used != header_bytes.size()) {
+        impl_->fault = err(Status::BadMagic, "persisted header has trailing bytes");
+        return;
+    }
+    if (h.file_uid != id.file_uid || h.version_timestamp != id.version_timestamp) {
+        impl_->fault = err(Status::IdentityMismatch, "persisted header belongs to another version");
+        return;
+    }
+    // Only what the first constructor could have produced is adopted. A header
+    // allowing compression would break the offset arithmetic; one already
+    // claiming uniform storage was never written by this class.
+    if (h.compressed() || h.uniform()) {
+        impl_->fault = err(Status::UnsupportedCapability, "persisted header is not a sealer header");
+        return;
+    }
+    if (h.encrypted() != opts.encrypt) {
+        impl_->fault = err(Status::BadKey, "persisted header disagrees about encryption");
+        return;
+    }
+    if (opts.encrypt) {
+        impl_->key = key_to_bytes(key);
+        if (impl_->key.size() != 32) {
+            impl_->fault = err(Status::BadKey, "AES-256 needs a 32-byte key");
+            return;
+        }
+    }
+    impl_->header = h;
+    impl_->header_bytes = header_bytes;
+    impl_->init_counts(plaintext_size);
+}
+
+BlockSealer::~BlockSealer() = default;
+
+Error BlockSealer::error() const { return impl_->fault; }
+const std::vector<uint8_t>& BlockSealer::header_bytes() const { return impl_->header_bytes; }
+uint32_t BlockSealer::block_size() const { return impl_->header.block_size; }
+uint32_t BlockSealer::block_count() const { return impl_->block_count; }
+uint64_t BlockSealer::plaintext_size() const { return impl_->plaintext_size; }
+size_t BlockSealer::block_plaintext_len(uint32_t i) const {
+    return i < impl_->block_count ? impl_->plain_len(i) : 0;
+}
+size_t BlockSealer::block_stored_len(uint32_t i) const {
+    return i < impl_->block_count ? impl_->plain_len(i) + impl_->tag() : 0;
+}
+uint64_t BlockSealer::block_stored_offset(uint32_t i) const { return impl_->stored_offset(i); }
+uint64_t BlockSealer::tail_offset() const {
+    const uint32_t last = impl_->block_count - 1;
+    return impl_->stored_offset(last) + impl_->plain_len(last) + impl_->tag();
+}
+uint64_t BlockSealer::stored_size() const {
+    // Trailer body: count(4) + plaintext size(8) + caps(2) + index(4 per block),
+    // plus its tag when encrypted; then the footer.
+    const uint64_t body = 4 + 8 + 2 + 4ull * impl_->block_count;
+    return tail_offset() + body + impl_->tag() + kFooterSize;
+}
+
+Error BlockSealer::seal_block(uint32_t i, const uint8_t* data, size_t n,
+                              std::vector<uint8_t>& out) const {
+    if (impl_->fault) return impl_->fault;
+    if (i >= impl_->block_count) return err(Status::RangeNotSatisfiable, "block index past the end");
+    if (n != impl_->plain_len(i)) {
+        return err(Status::ShortInput, "block " + std::to_string(i) + " needs " +
+                                           std::to_string(impl_->plain_len(i)) + " bytes, got " +
+                                           std::to_string(n));
+    }
+    // REPLACE the output: gcm_seal appends (Writer builds on that), and the
+    // upload path reuses one buffer for every block of a part.
+    out.clear();
+    if (!impl_->encrypt) {
+        out.assign(data, data + n);
+        return ok();
+    }
+    uint8_t nonce[kNonceSize];
+    make_nonce(impl_->header.salt, i, nonce);
+    const bool final_block = (i + 1 == impl_->block_count);
+    const auto aad = block_aad(impl_->header_bytes, impl_->id, i, final_block);
+    if (!gcm_seal(impl_->key, nonce, aad, data, n, out)) {
+        return err(Status::Internal, "block seal failed");
+    }
+    return ok();
+}
+
+Error BlockSealer::tail(std::vector<uint8_t>& out) const {
+    if (impl_->fault) return impl_->fault;
+    out.clear();
+    // Same trailer Writer::finish() emits for an uncompressed blob: every
+    // entry flagged raw, and uniform-stored-length when encrypted.
+    uint16_t caps = impl_->header.required_caps;
+    if (impl_->encrypt) caps |= kCapUniformStoredLength;
+    std::vector<uint8_t> body;
+    put_u32(body, impl_->block_count);
+    put_u64(body, impl_->plaintext_size);
+    put_u16(body, caps);
+    for (uint32_t i = 0; i < impl_->block_count; ++i) {
+        put_u32(body, static_cast<uint32_t>(impl_->plain_len(i) + impl_->tag()) | kBlockStoredRaw);
+    }
+    if (impl_->encrypt) {
+        uint8_t nonce[kNonceSize];
+        make_nonce(impl_->header.salt, kTrailerNonceIndex, nonce);
+        const auto aad = trailer_aad(impl_->header_bytes, impl_->id);
+        if (!gcm_seal(impl_->key, nonce, aad, body.data(), body.size(), out)) {
+            return err(Status::Internal, "trailer seal failed");
+        }
+    } else {
+        out.swap(body);
+    }
+    put_u64(out, tail_offset());
+    out.insert(out.end(), kMagic, kMagic + 4);
+    put_u32(out, 0);
+    return ok();
+}
+
 Error encode(const std::vector<uint8_t>& plaintext, const std::string& key,
              const VersionIdentity& id, std::vector<uint8_t>& out,
              const Options& opts) {

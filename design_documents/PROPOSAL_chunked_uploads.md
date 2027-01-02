@@ -308,3 +308,65 @@ Fix it with this work (count bytes in every streaming handler). It is also worth
 2. Bridge routes + §8.1 cap fix + capability + audit.
 3. SPA chunked uploader + resume UI + help.
 4. SDK helpers; then the sync daemon / backup client reuse it (`rsync_delta_updates.md` §20 step 3).
+
+## 14. As implemented (2027-01-01, branch `feat/chunked-upload` in core, http_bridge, frontend)
+
+Where the build departs from the proposal above, and why.
+
+- **Session tables are global, not per tenant.** `public.upload_session` and
+  `public.upload_part` carry a `tenant` column, and every query filters by tenant
+  AND owner. The disk reservation (§4.8) is a property of the storage volume,
+  which all tenants share. Admission has to add up every open session on it under
+  one lock, and per-tenant tables would have made that a query across every schema.
+- **The parts are written in place.** `<F>/<V>` is created empty by the O_EXCL
+  version claim, and the data goes to `<F>/<V>.upload` at the arithmetic offsets
+  the `BlockSealer` gives. Commit writes the trailer, truncates, fsyncs, does a
+  structural Reader open, then renames over the claim. The suffix exists because
+  `ObjectStoreSync` backs up any version-shaped local file it finds, and S3 is
+  write-once: a half-written blob under the version's own name would have been
+  uploaded. `get_local_file_paths` now skips upload artifacts.
+- **Conditional commit holds a real lock.** `insert_version` now takes a
+  transaction advisory lock on the file's head, and `upload_commit` takes the
+  same lock plus a name lock on parent+name. Before this, `if_match` was a read
+  followed by a write with no lock between them.
+- **A name can appear during an upload.** A new file's uid is fixed at create,
+  because the block AAD binds it. If another file takes the name before commit,
+  `replace=true` re-encodes the finished blob into that file via `put_stream`
+  (`reencoded: true` in the reply), and `replace=false` is a 409 `name_clash`.
+- **Limits.** Layer 4 (tenant quota) is N/A: the core has no tenant quota. The
+  bridge keeps no session cap of its own, because the core enforces the
+  per-user open-session count at admission. The TTL is stored per session, so
+  each part extends the expiry by that session's TTL, not by the current config.
+- **Hash.** The whole-file SHA-256 is computed by the core's maintenance thread
+  after commit. It is stored on the version (`content_sha256`), and a mismatch
+  with a client-declared `sha256` is recorded (`content_sha256_mismatch`). The
+  same pass is a full authenticated read of the committed blob.
+- **Audit.** One `write` at commit, detail `{"method":"chunked","parts":N,"bytes":B}`;
+  no filename. Events: FileCreated (new file) + FileUpdated, as touch + PUT.
+- **SPA.** Files of 64 MiB or more go chunked if `GET /v1/capabilities` says so.
+  Parts go 3 at a time; network errors, 408, 429 and 5xx are retried with
+  exponential back-off. A 409 "missing parts" at commit re-asks the server once.
+  Resume records live in localStorage, keyed by a hash of the user and by
+  parent+name+size+lastModified. Resuming means re-picking the same file. Cancel
+  DELETEs the session, and sign-out discards this user's sessions while the
+  token is still good. Without the capability, a file over 4 GiB is refused
+  before anything is created.
+
+### Bugs found while building it (all fixed on the branch)
+
+1. **A truncated single PUT became the current version.** When a client
+   disconnected mid-body, `StreamFileUpload`'s reader treated the failed `Read()`
+   as end-of-stream, and the partial body was committed. It now throws when the
+   call is cancelled. On the bridge, a Content-Length body that ends short is a
+   400, and the stream is cancelled rather than finished with `WritesDone`.
+2. **The core could terminate on the first chunk.** An exception from the first
+   `next_chunk` in `put_stream`'s format probe was not caught.
+3. **§8.1 (chunked-transfer bodies bypassing the cap).** Fixed as designed: every
+   JSON body is read through a bounded reader (413), and a streamed body is counted.
+4. **A reused seal buffer corrupted multi-block parts (caught by the live E2E).**
+   `gcm_seal` appends to its output; `BlockSealer::seal_block` did not clear it.
+   With one block per part (every unit test) this is invisible. With 8 MiB
+   parts of 1 MiB blocks, each encrypted block's slot got its predecessor's
+   ciphertext, and the download failed authentication at block 1. The
+   verification pass caught it (`FAILED verification: bad-block`), so the file
+   was never silently accepted. It now has a unit test and a multi-block live test.

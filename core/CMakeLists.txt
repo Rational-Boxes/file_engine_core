@@ -148,6 +148,7 @@ add_library(fileengine_core SHARED
     src/storage.cpp
     src/s3_storage.cpp
     src/filesystem.cpp
+    src/filesystem_uploads.cpp  # Chunked, resumable uploads (PROPOSAL_chunked_uploads.md)
     src/tenant_manager.cpp
     src/cache_manager.cpp
     src/acl_manager.cpp

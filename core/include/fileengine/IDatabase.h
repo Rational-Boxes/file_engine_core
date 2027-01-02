@@ -17,6 +17,7 @@
 
 #include "types.h"
 #include "accountability.h"
+#include "chunked_upload.h"
 #include <string>
 #include <vector>
 #include <map>
@@ -541,6 +542,111 @@ public:
             int /*limit*/, bool& /*has_more*/) {
         return Result<std::vector<StoredAccountabilityRecord>>::err(
             "accountability records are not available from this database implementation");
+    }
+
+    // -----------------------------------------------------------------------
+    // Chunked uploads (PROPOSAL_chunked_uploads.md §4). Sessions live in the
+    // GLOBAL schema with a tenant column on every row: the disk reservation is
+    // a property of the volume, not of a tenant, and the expiry sweep is one
+    // query. Every lookup is filtered by tenant AND owner, so an id is useless
+    // to anyone but its creator.
+    //
+    // Default bodies refuse, so the test doubles need not implement them.
+    // -----------------------------------------------------------------------
+
+    //: Insert a new session after checking, under one lock, the caller's
+    //: open-session count and in-flight bytes and the volume's reservation:
+    //: free_bytes − Σ(declared − received over every open session) −
+    //: declared ≥ floor_bytes. `s.id` and `s.storage_path` etc. are set by the
+    //: caller; created_at/expires_at come back from the database clock.
+    virtual UploadResult<UploadSession> upload_insert(const UploadSession& s, const UploadLimits& limits,
+                                                      uint64_t free_bytes, uint64_t floor_bytes) {
+        (void)s; (void)limits; (void)free_bytes; (void)floor_bytes;
+        return UploadResult<UploadSession>::fail(UploadError::Unavailable, "chunked uploads not supported");
+    }
+    //: The session and its received parts — only while open or committing,
+    //: and only for this tenant + owner.
+    virtual UploadResult<UploadStatus> upload_get(const std::string& id, const std::string& tenant,
+                                                  const std::string& owner) {
+        (void)id; (void)tenant; (void)owner;
+        return UploadResult<UploadStatus>::fail(UploadError::Unavailable, "chunked uploads not supported");
+    }
+    //: Record a part as received and push the expiry out by the session's own ttl. Refused with
+    //: Conflict unless the session is still open.
+    virtual UploadResult<bool> upload_record_part(const std::string& id, const std::string& tenant,
+                                                  const UploadPartRecord& part) {
+        (void)id; (void)tenant; (void)part;
+        return UploadResult<bool>::fail(UploadError::Unavailable, "chunked uploads not supported");
+    }
+    //: Forget a part before it is rewritten, so a rewrite that fails half-way
+    //: cannot leave the old record vouching for half-new bytes.
+    virtual UploadResult<bool> upload_forget_part(const std::string& id, const std::string& tenant, uint32_t n) {
+        (void)id; (void)tenant; (void)n;
+        return UploadResult<bool>::fail(UploadError::Unavailable, "chunked uploads not supported");
+    }
+    //: Compare-and-set the state. value=false when the session was not in `from`.
+    virtual UploadResult<bool> upload_transition(const std::string& id, const std::string& tenant,
+                                                 const std::string& from, const std::string& to) {
+        (void)id; (void)tenant; (void)from; (void)to;
+        return UploadResult<bool>::fail(UploadError::Unavailable, "chunked uploads not supported");
+    }
+    virtual UploadResult<bool> upload_delete(const std::string& id, const std::string& tenant) {
+        (void)id; (void)tenant;
+        return UploadResult<bool>::fail(UploadError::Unavailable, "chunked uploads not supported");
+    }
+    //: Open sessions past their expiry, and commits stuck in `committing` for
+    //: longer than stuck_commit_seconds (a crash mid-commit), across tenants.
+    virtual UploadResult<std::vector<UploadSession>> upload_list_stale(int64_t stuck_commit_seconds, int limit) {
+        (void)stuck_commit_seconds; (void)limit;
+        return UploadResult<std::vector<UploadSession>>::fail(UploadError::Unavailable, "chunked uploads not supported");
+    }
+
+    struct UploadCommitArgs {
+        std::string upload_id;
+        std::string tenant;
+        bool create_file = false;
+        std::string file_uid;
+        std::string parent_uid;          // create_file
+        std::string name;                // create_file
+        std::string owner;
+        int permissions = 0644;          // create_file
+        std::vector<AclGrant> grants;    // create_file
+        std::string version_timestamp;
+        int64_t size = 0;
+        std::string storage_path;
+        std::string revised_by;
+        std::string if_match;            // empty = unconditional
+        bool encrypted = true;
+        std::string declared_sha256;     // kept on the version for the background check
+    };
+    //: The commit transaction (§4.3 step 7): under the file's head lock (and,
+    //: for a new file, the parent+name lock) — name-clash check and file row +
+    //: ACLs, or the if_match head check; the version row and its transform
+    //: (v2, uncompressed); size and mtime; and the session's removal. All or
+    //: nothing. NameClash carries the existing uid in `error`; HeadMoved the head.
+    virtual UploadResult<UploadCommitResult> upload_commit(const UploadCommitArgs& a) {
+        (void)a;
+        return UploadResult<UploadCommitResult>::fail(UploadError::Unavailable, "chunked uploads not supported");
+    }
+
+    //: Per-version content hash (D2), written by the background pass.
+    //: `mismatch` records that a client-declared hash disagreed.
+    virtual Result<void> set_version_content_hash(const std::string& file_uid, const std::string& version_timestamp,
+                                                  const std::string& sha256_hex, bool mismatch,
+                                                  const std::string& tenant) {
+        (void)file_uid; (void)version_timestamp; (void)sha256_hex; (void)mismatch; (void)tenant;
+        return Result<void>::err("content hashes not supported");
+    }
+    struct VersionContentHash {
+        std::string sha256;              // empty = not computed (yet)
+        std::string declared_sha256;
+        bool mismatch = false;
+    };
+    virtual Result<VersionContentHash> get_version_content_hash(const std::string& file_uid,
+                                                                const std::string& version_timestamp,
+                                                                const std::string& tenant) {
+        (void)file_uid; (void)version_timestamp; (void)tenant;
+        return Result<VersionContentHash>::err("content hashes not supported");
     }
 };
 

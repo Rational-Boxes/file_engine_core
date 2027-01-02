@@ -218,6 +218,27 @@ int main(int argc, char** argv) {
     std::cout << "Initializing filesystem..." << std::endl;
     auto filesystem = std::make_shared<fileengine::FileSystem>(tenant_manager);
     filesystem->set_acl_manager(acl_manager);
+    {
+        // Chunked upload limits (PROPOSAL_chunked_uploads.md §4.8, D5).
+        fileengine::UploadLimits ul;
+        ul.part_size = static_cast<uint64_t>(config.upload_part_size_mb) << 20;
+        ul.max_file_bytes = static_cast<uint64_t>(config.upload_max_file_mb) << 20;
+        ul.max_inflight_bytes_per_user = static_cast<uint64_t>(config.upload_max_inflight_mb_per_user) << 20;
+        ul.max_open_sessions_per_user = config.upload_max_open_sessions_per_user;
+        ul.disk_floor_bytes = static_cast<uint64_t>(config.upload_disk_floor_mb) << 20;
+        ul.disk_floor_fraction = config.upload_disk_floor_percent / 100.0;
+        ul.session_ttl_seconds = config.upload_session_ttl_seconds;
+        // A configured part size below the client minimum lowers the minimum
+        // with it, rather than making every client request fall back.
+        ul.min_part_size = std::min<uint64_t>(ul.min_part_size, ul.part_size);
+        filesystem->set_upload_limits(ul);
+        SERVER_LOG_INFO("Server", "chunked uploads: part " + std::to_string(config.upload_part_size_mb) +
+                        " MiB, max file " + std::to_string(config.upload_max_file_mb) + " MiB, in flight per user " +
+                        std::to_string(config.upload_max_inflight_mb_per_user) + " MiB, floor max(" +
+                        std::to_string(config.upload_disk_floor_mb) + " MiB, " +
+                        std::to_string(config.upload_disk_floor_percent) + "%), ttl " +
+                        std::to_string(config.upload_session_ttl_seconds) + " s");
+    }
 
     // Who must acknowledge an erasure before it counts as complete (§5.4.3).
     //

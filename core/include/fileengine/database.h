@@ -374,6 +374,26 @@ public:
     ConnectionPoolStats secondary_pool_stats() const;
     bool has_secondary_pool() const { return secondary_pool_ != nullptr; }
 
+    // Chunked uploads (IDatabase, PROPOSAL_chunked_uploads.md §4).
+    UploadResult<UploadSession> upload_insert(const UploadSession& s, const UploadLimits& limits,
+                                              uint64_t free_bytes, uint64_t floor_bytes) override;
+    UploadResult<UploadStatus> upload_get(const std::string& id, const std::string& tenant,
+                                          const std::string& owner) override;
+    UploadResult<bool> upload_record_part(const std::string& id, const std::string& tenant,
+                                          const UploadPartRecord& part) override;
+    UploadResult<bool> upload_forget_part(const std::string& id, const std::string& tenant, uint32_t n) override;
+    UploadResult<bool> upload_transition(const std::string& id, const std::string& tenant,
+                                         const std::string& from, const std::string& to) override;
+    UploadResult<bool> upload_delete(const std::string& id, const std::string& tenant) override;
+    UploadResult<std::vector<UploadSession>> upload_list_stale(int64_t stuck_commit_seconds, int limit) override;
+    UploadResult<UploadCommitResult> upload_commit(const UploadCommitArgs& a) override;
+    Result<void> set_version_content_hash(const std::string& file_uid, const std::string& version_timestamp,
+                                          const std::string& sha256_hex, bool mismatch,
+                                          const std::string& tenant) override;
+    Result<VersionContentHash> get_version_content_hash(const std::string& file_uid,
+                                                        const std::string& version_timestamp,
+                                                        const std::string& tenant) override;
+
 private:
     // Primary connection pool (main database)
     std::shared_ptr<ConnectionPool> connection_pool_;
