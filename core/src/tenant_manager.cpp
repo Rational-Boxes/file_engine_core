@@ -46,22 +46,33 @@ TenantContext* TenantManager::get_tenant_context(const std::string& tenant_id) {
         return nullptr;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    // Check if tenant context already exists
-    auto it = tenant_contexts_.find(actual_tenant_id);
-    if (it != tenant_contexts_.end()) {
-        return it->second.get();
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (;;) {
+        auto it = tenant_contexts_.find(actual_tenant_id);
+        if (it != tenant_contexts_.end()) {
+            return it->second.get();
+        }
+        if (building_.count(actual_tenant_id) == 0) break;
+        // Someone else is building this tenant: wait for them, not for a lock
+        // every other tenant needs too.
+        built_cv_.wait(lock);
     }
 
-    // Create a new tenant context which will ensure database structures exist
-    TenantContext* context = create_tenant_context(actual_tenant_id);
+    // Build it ourselves, without the lock: the schema migration and the
+    // storage/object-store setup are real work, and no other tenant should
+    // wait for them. A failed build caches nothing, so the next caller retries.
+    building_.insert(actual_tenant_id);
+    lock.unlock();
+    std::unique_ptr<TenantContext> context(create_tenant_context(actual_tenant_id));
+    lock.lock();
+    building_.erase(actual_tenant_id);
+    TenantContext* out = nullptr;
     if (context) {
-        tenant_contexts_[actual_tenant_id] = std::unique_ptr<TenantContext>(context);
-        return context;
+        out = context.get();
+        tenant_contexts_[actual_tenant_id] = std::move(context);
     }
-
-    return nullptr;
+    built_cv_.notify_all();
+    return out;
 }
 
 bool TenantManager::initialize_tenant(const std::string& tenant_id,
@@ -100,7 +111,10 @@ Result<void> TenantManager::remove_tenant(const std::string& tenant_id,
         actual_tenant_id = "default";  // Use "default" tenant when no tenant is specified
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
+    // A build in flight finishes first, so a removal never races it into
+    // re-creating the tenant it is deleting.
+    built_cv_.wait(lock, [&] { return building_.count(actual_tenant_id) == 0; });
 
     auto it = tenant_contexts_.find(actual_tenant_id);
     if (it == tenant_contexts_.end()) {

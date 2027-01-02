@@ -858,6 +858,17 @@ set_tests_properties(acl_subtree_live_tests PROPERTIES SKIP_RETURN_CODE 77)
 set_tests_properties(accountability_live_tests PROPERTIES
     LABELS "lifecycle" TIMEOUT 300 SKIP_RETURN_CODE 77)
 
+# TenantManager: one tenant's first contact must not stall the others
+# (measured 2027-01-02: ~2 s per tenant under one mutex after a core restart).
+add_executable(tenant_context_live_tests tenant_context_live_tests.cpp)
+target_include_directories(tenant_context_live_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/include)
+target_link_libraries(tenant_context_live_tests
+    fileengine_core ${LIBPQ_LIBRARIES} Threads::Threads)
+add_test(NAME tenant_context_live_tests COMMAND tenant_context_live_tests)
+set_tests_properties(tenant_context_live_tests PROPERTIES
+    LABELS "live" TIMEOUT 300 SKIP_RETURN_CODE 77)
+
 # Configuration precedence: environment > .env > .conf > built-in default.
 # Uses a temporary working directory, so the repository's own .env is untouched.
 add_executable(test_config_precedence test_config_precedence.cpp)
