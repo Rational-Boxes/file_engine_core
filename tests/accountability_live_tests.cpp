@@ -522,6 +522,39 @@ static void test_cursor_reads_forward_exactly_once(Database& db) {
           "the head seq matches, so a hint can be checked for staleness");
 }
 
+static void test_the_cursor_is_exclusive_to_the_microsecond(Database& db) {
+    std::cout << "test_the_cursor_is_exclusive_to_the_microsecond\n";
+    // The read's predicate was rewritten (2027-01-02) from an expression over
+    // ts, which no index could serve, to a bound on ts itself. It must mean
+    // exactly the same: strictly newer than the cursor, to the microsecond.
+    const std::string tenant = new_tenant(db, "boundary");
+    for (int i = 0; i < 3; ++i) {
+        CHECK(db.add_acl("res-" + std::to_string(i), "bob", 0, 0x400, tenant,
+                         ctx_for("alice")).success, "grant");
+    }
+    bool has_more = false;
+    auto all = db.list_accountability_records(tenant, 0, 10, has_more);
+    CHECK(all.success && all.value.size() == 3, "three records");
+    if (!all.success || all.value.size() != 3) return;
+    const long long mid = all.value[1].ts_micros;
+
+    auto at = db.list_accountability_records(tenant, mid, 10, has_more);
+    CHECK(at.success && at.value.size() == 1 && at.value[0].seq == all.value[2].seq,
+          "a cursor AT a record's ts excludes it");
+    auto before = db.list_accountability_records(tenant, mid - 1, 10, has_more);
+    CHECK(before.success && before.value.size() == 2 && before.value[0].seq == all.value[1].seq,
+          "a cursor one microsecond earlier includes it");
+
+    // The global chain uses the same predicate.
+    auto g = db.list_accountability_records(kGlobalChainKey, 0, 1, has_more);
+    CHECK(g.success, "the global chain reads");
+    if (g.success && !g.value.empty()) {
+        auto g_at = db.list_accountability_records(kGlobalChainKey, g.value[0].ts_micros, 1, has_more);
+        CHECK(g_at.success && (g_at.value.empty() || g_at.value[0].seq > g.value[0].seq),
+              "the global cursor is exclusive too");
+    }
+}
+
 static void test_detail_survives_the_read_path_byte_for_byte(Database& db) {
     std::cout << "test_detail_survives_the_read_path_byte_for_byte\n";
     const std::string tenant = new_tenant(db, "detail");
@@ -723,6 +756,7 @@ int main() {
     test_ts_survives_a_backwards_clock_step(db);
     test_the_core_can_answer_accountability_questions_alone(db);
     test_cursor_reads_forward_exactly_once(db);
+    test_the_cursor_is_exclusive_to_the_microsecond(db);
     test_detail_survives_the_read_path_byte_for_byte(db);
     test_tenant_lifecycle_is_recorded_globally(db);
     test_a_recreated_tenant_starts_a_fresh_chain(db);

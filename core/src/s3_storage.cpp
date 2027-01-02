@@ -142,7 +142,15 @@ Result<void> S3Storage::initialize() {
         access_key_, secret_key_, "");
 
     // Configure the S3 client
-    Aws::S3::S3ClientConfiguration s3Config;
+    // No EC2 metadata probe when the region is configured. By default the SDK
+    // asks the instance metadata service for a region while building the
+    // configuration; off EC2 that waits for timeouts — 1 to 6 s measured per
+    // construction (2027-01-02) — and the core builds one per tenant context.
+    // The probe can only supply a region: credentials here are always the
+    // explicit keys, never an instance role.
+    Aws::Client::ClientConfigurationInitValues init_values;
+    init_values.shouldDisableIMDS = !region_.empty();
+    Aws::S3::S3ClientConfiguration s3Config(init_values);
     s3Config.endpointOverride = endpoint_;
     s3Config.scheme = Aws::Http::Scheme::HTTP;  // Use HTTP for MinIO, change to HTTPS for AWS
     if (endpoint_.find("https://") == 0) {

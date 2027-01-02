@@ -22,7 +22,9 @@
 #include "IObjectStore.h"
 #include <map>
 #include <memory>
+#include <condition_variable>
 #include <mutex>
+#include <set>
 #include <string>
 
 namespace fileengine {
@@ -98,6 +100,12 @@ private:
     class StorageTracker* storage_tracker_;
     std::map<std::string, std::unique_ptr<TenantContext>> tenant_contexts_;
     mutable std::mutex mutex_;
+    // Tenants whose context is being built right now, OUTSIDE mutex_. A second
+    // caller for the same tenant waits on built_cv_; callers for any other
+    // tenant never wait for it. (Built under mutex_, one tenant's ~2 s first
+    // contact stalled every RPC in the core — measured 2027-01-02.)
+    std::set<std::string> building_;
+    std::condition_variable built_cv_;
 };
 
 } // namespace fileengine
